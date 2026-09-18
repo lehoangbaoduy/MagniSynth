@@ -2,7 +2,8 @@
   "specPrefix": "MAGNI",
   "gatedGlobs": [
     "src/**/*.ts",
-    "src/**/*.tsx"
+    "src/**/*.tsx",
+    "magniprep/**/*.py"
   ],
   "exemptGlobs": [
     "**/*.md",
@@ -12,7 +13,8 @@
   ],
   "testGlobs": [
     "**/*.test.ts",
-    "**/*.spec.ts"
+    "**/*.spec.ts",
+    "tests/**/*.py"
   ],
   "testCommands": [
     {
