@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.coverage
+htmlcov/
+output/
+*.egg-info/
+magnification images/
+.playwright-mcp/
+

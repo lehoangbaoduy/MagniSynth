@@ -1,0 +1,1740 @@
+"""Local review app: thin HTTP layer over magniprep.review_store (spec
+MAGNI-DOM-006).
+
+Not unit-tested with exhaustive HTTP-plumbing assertions -- the real
+logic lives in review_store.py, which has full TDD coverage. This
+module's own risk is almost entirely about correctly wiring store calls
+to HTTP verbs/paths; tests/test_review_app.py's single smoke test (bind
+on port 0, round-trip /api/queue and /api/review) is enough to catch a
+mismatch there.
+
+Security posture (this module is what actually touches the network):
+- Binds to 127.0.0.1 by default -- a single local operator's tool, never
+  intended to be reachable from another machine.
+- The client never supplies a raw filesystem path. Every served image is
+  looked up server-side from a ReviewItem by pair_key (a sha256 hash the
+  client cannot forge into an arbitrary path), and the resolved path is
+  additionally checked to stay inside output_root/input_root before being
+  opened, as defense in depth (`_safe_resolve`).
+- The page renders reviewer notes via `textContent`, never `innerHTML`,
+  so a note containing HTML/script content displays as plain text rather
+  than executing.
+- POST bodies are capped at MAX_BODY_BYTES before being read at all.
+"""
+import json
+import math
+import threading
+from dataclasses import asdict
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import cv2
+
+from magniprep.chaining import ChainConfig
+from magniprep.config import PipelineConfig
+from magniprep.registration import RegistrationConfig
+from magniprep.review_actions import (
+    AnchorRequest, ManualAnchorRequest, ManualPlacementRequest, apply_manual_anchor, preview_manual_anchor, reprocess_flagged_pairs,
+)
+from magniprep.review_store import (
+    RESET_DECISION,
+    ReviewItem,
+    load_review_queue,
+    read_decision_history,
+    read_latest_decisions,
+    reset_all_reviews,
+    save_review,
+)
+
+DISPLAY_WIDTH = 700
+MIN_REQUEST_WIDTH = 64
+MAX_REQUEST_WIDTH = 8192
+MAX_BODY_BYTES = 10_000
+JPEG_PARAMS = [cv2.IMWRITE_JPEG_QUALITY, 88]
+
+
+def _item_to_json_dict(item: ReviewItem) -> dict:
+    return {
+        "pair_key": item.pair_key,
+        "sample": item.sample,
+        "low_mag": item.low_mag,
+        "high_mag": item.high_mag,
+        "high_image": item.high_image,
+        "low_image": item.low_image,
+        "crop_box": asdict(item.crop_box) if item.crop_box is not None else None,
+        "confidence": item.confidence,
+        "status": item.status,
+        "reason": item.reason,
+        "run_id": item.run_id,
+        "output_crop_path": item.output_crop_path,
+        "intended_box": asdict(item.intended_box) if item.intended_box is not None else None,
+        "layout_x": item.layout_x,
+        "layout_y": item.layout_y,
+        "layout_agreeing_tiles": item.layout_agreeing_tiles,
+        "out_of_frame_overhang_x": item.out_of_frame_overhang_x,
+        "out_of_frame_overhang_y": item.out_of_frame_overhang_y,
+        "sift_agreement": item.sift_agreement,
+        "sift_dx": item.sift_dx,
+        "sift_dy": item.sift_dy,
+        "sift_inliers": item.sift_inliers,
+    }
+
+
+def _manifest_record_to_json_dict(record) -> dict:
+    return {
+        "sample": record.sample, "low_mag": record.low_mag, "high_mag": record.high_mag,
+        "low_image": record.low_image, "high_image": record.high_image,
+        "status": record.status, "registration_method": record.registration_method,
+        "crop_box": asdict(record.crop_box) if record.crop_box is not None else None,
+        "confidence": record.confidence, "reason": record.reason,
+        "output_crop_path": record.output_crop_path, "run_id": record.run_id,
+    }
+
+
+def _decision_to_json_dict(decision) -> dict:
+    return {
+        "pair_key": decision.pair_key,
+        "decision": decision.decision,
+        "notes": decision.notes,
+        "reviewed_at": decision.reviewed_at,
+        "reviewed_confidence": decision.reviewed_confidence,
+        "reviewed_run_id": decision.reviewed_run_id,
+        # "human" (a browser click) vs "claude-code" (the reprocess
+        # convergence policy's auto manual_needed mark) -- exposed so
+        # Phase 7 sign-off can tell which decisions were the stakeholder's
+        # own without reading review_decisions.jsonl directly.
+        "actor": decision.actor,
+    }
+
+
+def _resize_for_display(img, target_width: int = DISPLAY_WIDTH):
+    h, w = img.shape[:2]
+    if w == target_width:
+        return img
+    scale = target_width / w
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+    return cv2.resize(img, (target_width, max(1, round(h * scale))), interpolation=interp)
+
+
+def _safe_resolve_relative(base: Path, relative: str) -> Path | None:
+    """For a path that is genuinely relative TO base -- an item's
+    high_image, which is always sample-relative to input_root. Joins then
+    confirms the resolved result stays inside base. Defense in depth:
+    every caller here only ever passes a path taken from a ReviewItem the
+    server itself computed from trusted manifest data, never a raw
+    client-supplied path."""
+    base = base.resolve()
+    candidate = (base / relative).resolve()
+    if not candidate.is_relative_to(base):
+        return None
+    return candidate
+
+
+def _safe_resolve_contained(base: Path, path_str: str) -> Path | None:
+    """For a path that is already complete in its own right -- an item's
+    output_crop_path, which pipeline.py writes relative to whatever cwd
+    the batch run itself used (pair_output_dir(output_root, ...) is never
+    resolved to absolute), NOT relative to output_root. Joining it onto
+    output_root here would double-prefix it and always 404. Resolved
+    independently (respecting the same process cwd pipeline.py used),
+    then checked to land inside base."""
+    base = base.resolve()
+    candidate = Path(path_str).resolve()
+    if not candidate.is_relative_to(base):
+        return None
+    return candidate
+
+
+def _run_id(prefix: str) -> str:
+    return f"{prefix}-{datetime.now(timezone.utc).isoformat()}"
+
+
+def make_handler(
+    output_root: Path, input_root: Path, decisions_path: Path,
+    config: PipelineConfig | None = None,
+    registration_config: RegistrationConfig | None = None,
+    chain_config: ChainConfig | None = None,
+):
+    output_root = Path(output_root)
+    input_root = Path(input_root)
+    decisions_path = Path(decisions_path)
+    # Same defaults magniprep.cli's own batch entrypoint uses when no
+    # explicit flags are passed -- reprocessing a pair should use the same
+    # tunables the original run would have, absent any project mechanism
+    # (out of scope here, YAGNI) for recalling which flags a specific past
+    # run actually used.
+    config = config or PipelineConfig()
+    registration_config = registration_config or RegistrationConfig()
+    chain_config = chain_config or ChainConfig()
+    # patch_manifest_record (and save_review's append) are plain
+    # read-then-write file operations with no locking of their own, and
+    # ThreadingHTTPServer runs every connection on its own thread -- one
+    # shared lock around each write-handling POST route serializes every
+    # write this app makes, so two requests touching the same manifest.json
+    # (e.g. a manual anchor and a reprocess on the same sample) can never
+    # interleave and silently lose one write. A single lock (not
+    # per-pair-dir) is a deliberate simplification: this is a local
+    # single-operator tool, not a throughput-sensitive service.
+    write_lock = threading.Lock()
+
+    class ReviewHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass  # single local operator -- the default stderr access log is just noise
+
+        def _queue_with_decisions(self) -> list[dict]:
+            items = load_review_queue(output_root)
+            latest = read_latest_decisions(decisions_path)
+            out = []
+            for item in items:
+                d = _item_to_json_dict(item)
+                decision = latest.get(item.pair_key)
+                d["decision"] = decision.decision if decision else None
+                d["notes"] = decision.notes if decision else None
+                d["reviewed_at"] = decision.reviewed_at if decision else None
+                d["actor"] = decision.actor if decision else None
+                out.append(d)
+            return out
+
+        def _find_item(self, pair_key: str | None) -> ReviewItem | None:
+            if not pair_key:
+                return None
+            for item in load_review_queue(output_root):
+                if item.pair_key == pair_key:
+                    return item
+            return None
+
+        def _send_json(self, payload, status: int = 200) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_jpeg(self, img) -> None:
+            ok, buf = cv2.imencode(".jpg", img, JPEG_PARAMS)
+            if not ok:
+                self.send_error(500, "failed to encode image")
+                return
+            body = buf.tobytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            # A manual anchor rewrites a crop in place under the same URL.
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _serve_index(self) -> None:
+            body = _INDEX_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _requested_width(self, query: dict) -> int | None | str:
+            """Width the client asked for: DISPLAY_WIDTH by default, None for
+            native resolution (`full=1`, used by the modal viewer), or the
+            string "bad" for an unusable `width`."""
+            if query.get("full", [""])[0] == "1":
+                return None
+            raw = query.get("width", [None])[0]
+            if raw is None:
+                return DISPLAY_WIDTH
+            try:
+                width = int(raw)
+            except ValueError:
+                return "bad"
+            return width if MIN_REQUEST_WIDTH <= width <= MAX_REQUEST_WIDTH else "bad"
+
+        def _serve_resolved_image(self, resolved: Path | None, query: dict | None = None) -> None:
+            width = self._requested_width(query or {})
+            if width == "bad":
+                self.send_error(400, "width must be an integer between %d and %d" % (MIN_REQUEST_WIDTH, MAX_REQUEST_WIDTH))
+                return
+            if resolved is None or not resolved.is_file():
+                self.send_error(404)
+                return
+            img = cv2.imread(str(resolved), cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                self.send_error(404)
+                return
+            self._send_jpeg(img if width is None else _resize_for_display(img, width))
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            query = parse_qs(parsed.query)
+            if parsed.path == "/":
+                self._serve_index()
+            elif parsed.path == "/api/queue":
+                self._send_json(self._queue_with_decisions())
+            elif parsed.path == "/api/history":
+                pair_key = query.get("pair_key", [None])[0]
+                history = read_decision_history(decisions_path, pair_key=pair_key)
+                self._send_json([_decision_to_json_dict(h) for h in history])
+            elif parsed.path == "/images/crop":
+                item = self._find_item(query.get("key", [None])[0])
+                resolved = (
+                    _safe_resolve_contained(output_root, item.output_crop_path)
+                    if item and item.output_crop_path else None
+                )
+                self._serve_resolved_image(resolved, query)
+            elif parsed.path == "/images/high":
+                item = self._find_item(query.get("key", [None])[0])
+                resolved = _safe_resolve_relative(input_root, item.high_image) if item else None
+                self._serve_resolved_image(resolved, query)
+            elif parsed.path == "/images/low":
+                item = self._find_item(query.get("key", [None])[0])
+                resolved = (
+                    _safe_resolve_relative(input_root, item.low_image)
+                    if item and item.low_image else None
+                )
+                self._serve_resolved_image(resolved, query)
+            else:
+                self.send_error(404)
+
+        def _read_json_body(self) -> dict | None:
+            """Shared by every POST route: enforces application/json (closes
+            a cross-origin blind-write path -- a plain HTML form with
+            enctype="text/plain" skips CORS preflight and cannot set this
+            header), a sane Content-Length, and a JSON object body. Sends
+            the error response itself and returns None on any failure, so
+            callers just need to check for None."""
+            content_type = self.headers.get("Content-Type", "")
+            if not content_type.startswith("application/json"):
+                self.send_error(400, "Content-Type must be application/json")
+                return None
+            try:
+                length = int(self.headers.get("Content-Length", 0) or 0)
+            except ValueError:
+                self.send_error(400, "invalid Content-Length header")
+                return None
+            if length <= 0 or length > MAX_BODY_BYTES:
+                self.send_error(400, "invalid request body")
+                return None
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                self.send_error(400, "malformed request body")
+                return None
+            if not isinstance(payload, dict):
+                self.send_error(400, "request body must be a JSON object")
+                return None
+            return payload
+
+        def _handle_review(self) -> None:
+            payload = self._read_json_body()
+            if payload is None:
+                return
+            try:
+                pair_key = payload["pair_key"]
+                decision = payload["decision"]
+                notes = payload.get("notes")
+            except (KeyError, TypeError):
+                self.send_error(400, "malformed request body")
+                return
+            item = self._find_item(pair_key)
+            if item is None:
+                self.send_error(404, "unknown pair_key")
+                return
+            if decision == RESET_DECISION:
+                self.send_error(400, "use /api/reset to reset reviews")
+                return
+            try:
+                record = save_review(decisions_path, item, decision, notes=notes)
+            except ValueError as e:
+                self.send_error(400, str(e))
+                return
+            self._send_json(_decision_to_json_dict(record))
+
+        def _read_anchor_request(self) -> tuple[str, AnchorRequest] | None:
+            """Shared by the anchor apply and preview routes. Accepts either
+            two clicks (low/high) or a dragged tile origin (`x_min`/`y_min`).
+            Sends the error response itself and returns None on any failure."""
+            payload = self._read_json_body()
+            if payload is None:
+                return None
+            try:
+                if "x_min" in payload or "y_min" in payload:
+                    request: AnchorRequest = ManualPlacementRequest(
+                        x_min=float(payload["x_min"]), y_min=float(payload["y_min"]),
+                    )
+                else:
+                    request = ManualAnchorRequest(
+                        low_click_x=float(payload["low_click_x"]),
+                        low_click_y=float(payload["low_click_y"]),
+                        low_display_width=float(payload["low_display_width"]),
+                        low_display_height=float(payload["low_display_height"]),
+                        high_click_x=float(payload["high_click_x"]),
+                        high_click_y=float(payload["high_click_y"]),
+                        high_display_width=float(payload["high_display_width"]),
+                        high_display_height=float(payload["high_display_height"]),
+                    )
+                # json.loads and float() both accept NaN/Infinity, which
+                # would otherwise blow up deep in the box math.
+                if not all(math.isfinite(v) for v in vars(request).values()):
+                    raise ValueError("non-finite coordinate")
+                return payload["pair_key"], request
+            except (KeyError, TypeError, ValueError):
+                self.send_error(400, "malformed request body")
+                return None
+
+        def _handle_manual_anchor_preview(self) -> None:
+            parsed_request = self._read_anchor_request()
+            if parsed_request is None:
+                return
+            pair_key, request = parsed_request
+            item = self._find_item(pair_key)
+            if item is None:
+                self.send_error(404, "unknown pair_key")
+                return
+            try:
+                preview = preview_manual_anchor(item, request, input_root)
+            except (ValueError, OSError, OverflowError) as e:
+                self.send_error(400, str(e))
+                return
+            self._send_json({
+                "in_bounds": preview.in_bounds,
+                "box": {
+                    "x_min": preview.box.x_min, "y_min": preview.box.y_min,
+                    "x_max": preview.box.x_max, "y_max": preview.box.y_max,
+                },
+                "low_width": preview.low_width, "low_height": preview.low_height,
+                "applicable": preview.applicable, "visible_fraction": preview.visible_fraction,
+                "overflow": {
+                    "left": preview.overflow_left, "top": preview.overflow_top,
+                    "right": preview.overflow_right, "bottom": preview.overflow_bottom,
+                },
+            })
+
+        def _handle_manual_anchor(self) -> None:
+            parsed_request = self._read_anchor_request()
+            if parsed_request is None:
+                return
+            pair_key, request = parsed_request
+            item = self._find_item(pair_key)
+            if item is None:
+                self.send_error(404, "unknown pair_key")
+                return
+            try:
+                updated = apply_manual_anchor(
+                    item=item, request=request, input_root=input_root, output_root=output_root,
+                    decisions_path=decisions_path, run_id=_run_id("manual-anchor"),
+                    pipeline_version=config.pipeline_version, actor="human",
+                )
+            except (ValueError, OSError, OverflowError) as e:
+                self.send_error(400, str(e))
+                return
+            self._send_json(_manifest_record_to_json_dict(updated))
+
+        def _handle_reset(self) -> None:
+            self._read_json_body()  # body is ignored; read so the request is drained
+            self._send_json({"reset_count": reset_all_reviews(output_root, decisions_path)})
+
+        def _handle_reprocess(self) -> None:
+            # A POST with no meaningful body today (the client sends {}) --
+            # reads it anyway via _read_json_body for consistency with the
+            # other two POST routes and so a future filter parameter (e.g.
+            # "just this one sample") has somewhere to land without a
+            # breaking change.
+            payload = self._read_json_body()
+            if payload is None:
+                return
+            outcomes = reprocess_flagged_pairs(
+                output_root=output_root, input_root=input_root, decisions_path=decisions_path,
+                config=config, registration_config=registration_config, chain_config=chain_config,
+                run_id=_run_id("reprocess"),
+            )
+            auto_marked = 0
+            for outcome in outcomes:
+                if outcome.error is not None:
+                    # A failed pair has new_record=None -- nothing to read
+                    # a fresh status from, and nothing was actually
+                    # (re)confirmed unchanged, so it must NOT be treated
+                    # like a successful-but-unchanged result below. It
+                    # stays "regenerate" and was already logged to stderr
+                    # by reprocess_flagged_pairs itself.
+                    continue
+                if not outcome.changed:
+                    # Registration is deterministic: an unchanged result
+                    # means the algorithm cannot do better on its own, so
+                    # this pair genuinely needs a human's manual anchor --
+                    # without this, the flagged set never shrinks and
+                    # "Reprocess" becomes an infinite, costly no-op loop.
+                    # Attributed to "claude-code" (not "human") so Phase 7
+                    # sign-off can still tell this apart from a decision
+                    # the stakeholder actually made themselves.
+                    reprocessed_item = ReviewItem(
+                        pair_key=outcome.pair_key, sample=outcome.new_record.sample,
+                        low_mag=outcome.new_record.low_mag, high_mag=outcome.new_record.high_mag,
+                        high_image=outcome.new_record.high_image, low_image=outcome.new_record.low_image,
+                        output_crop_path=outcome.new_record.output_crop_path,
+                        crop_box=outcome.new_record.crop_box, confidence=outcome.new_record.confidence,
+                        status=outcome.new_record.status, reason=outcome.new_record.reason,
+                        run_id=outcome.new_record.run_id,
+                    )
+                    save_review(
+                        decisions_path, reprocessed_item, decision="manual_needed", actor="claude-code",
+                        notes=f"reprocessed ({outcome.new_record.run_id}); result identical -- "
+                              "registration is deterministic, this pair needs a manual anchor",
+                    )
+                    auto_marked += 1
+            self._send_json({
+                "reprocessed_count": len(outcomes),
+                "changed_count": sum(1 for o in outcomes if o.error is None and o.changed),
+                "error_count": sum(1 for o in outcomes if o.error is not None),
+                "auto_marked_manual_needed": auto_marked,
+            })
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/manual-anchor/preview":
+                # Read-only (no manifest/decision writes), so it does not
+                # need write_lock and must not queue behind a slow Reprocess.
+                self._handle_manual_anchor_preview()
+                return
+            if parsed.path not in ("/api/review", "/api/manual-anchor", "/api/reprocess", "/api/reset"):
+                self.send_error(404)
+                return
+            # Every POST route ends up reading-then-writing manifest.json
+            # and/or decisions_path -- see write_lock's own comment above
+            # for why this needs to serialize across all three, not just
+            # within one.
+            with write_lock:
+                if parsed.path == "/api/review":
+                    self._handle_review()
+                elif parsed.path == "/api/manual-anchor":
+                    self._handle_manual_anchor()
+                elif parsed.path == "/api/reset":
+                    self._handle_reset()
+                else:
+                    self._handle_reprocess()
+
+    return ReviewHandler
+
+
+def run_server(
+    output_root: Path, input_root: Path, decisions_path: Path, host: str = "127.0.0.1", port: int = 0,
+    config: PipelineConfig | None = None,
+    registration_config: RegistrationConfig | None = None,
+    chain_config: ChainConfig | None = None,
+) -> ThreadingHTTPServer:
+    handler_cls = make_handler(output_root, input_root, decisions_path, config, registration_config, chain_config)
+    return ThreadingHTTPServer((host, port), handler_cls)
+
+
+_INDEX_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MagniSynth Crop Review</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 1.5rem; background: #14161a; color: #e8e8ea; }
+  h1 { font-size: 1.1rem; font-weight: 600; margin: 0 0 1rem; }
+  .filters { display: flex; gap: .5rem; margin-bottom: 1rem; }
+  .filters button { background: #24262c; border: 1px solid #3a3d44; color: #c8c8cc; padding: .35rem .75rem;
+    border-radius: 6px; cursor: pointer; font-size: .85rem; }
+  .filters button.active { background: #3a5bd0; border-color: #3a5bd0; color: white; }
+  .card { background: #1c1e23; border: 1px solid #2c2f36; border-radius: 10px; padding: 1rem; margin-bottom: 1rem;
+    transition: background-color 0.7s ease, border-color 0.7s ease; }
+  .card.flash-accept { background-color: #1c2f22; border-color: #3fae6a; }
+  .card.flash-regenerate { background-color: #2f1c1c; border-color: #ae3f3f; }
+  .card.flash-manual { background-color: #2f2a1c; border-color: #aea23f; }
+  .card button:disabled { opacity: 0.6; cursor: default; }
+  .verify-badge { display: inline-block; padding: .1rem .5rem; border-radius: 999px; font-size: .75rem;
+    margin-left: .5rem; }
+  .verify-badge.disagree { background: #40241e; color: #f2a08b; }
+  .verify-badge.agree { background: #1e3a30; color: #7fd6a6; }
+  .verify-badge.out_of_frame { background: #402f1e; color: #e0b878; }
+  .no-crop { display: flex; align-items: center; justify-content: center; text-align: center; min-height: 12rem;
+    padding: 1rem; border: 1px dashed #5a4a2c; border-radius: 6px; background: #1d1b17; color: #e0b878;
+    font-size: .85rem; }
+  .card h2 { font-size: .95rem; margin: 0 0 .25rem; }
+  .meta { font-size: .8rem; color: #9a9ca3; margin-bottom: .75rem; }
+  /* Both figures of a pair share one frame (the tile's aspect ratio) so they
+     always render at equal size. Frames have a fixed CSS width (--img-w):
+     sized as a share of the window they would never change on screen when
+     the browser zooms, because zoom just changes the window's CSS width.
+     The card scrolls sideways when the images are wider than the window. */
+  .image-frame img { cursor: zoom-in; }
+  .image-modal { position: fixed; inset: 0; z-index: 50; display: flex; flex-direction: column;
+    background: rgba(8,9,11,.98); }
+  .image-modal[hidden] { display: none; }
+  .image-modal-bar { display: flex; align-items: center; gap: .5rem; padding: .6rem 1rem; flex-wrap: wrap; }
+  .image-modal-bar button { background: #24262c; border: 1px solid #3a3d44; color: #c8c8cc; border-radius: 6px;
+    padding: .3rem .75rem; cursor: pointer; font-size: .85rem; }
+  .image-modal-bar button.active { background: #1e2f40; border-color: #2f4f6b; color: #78b8e0; }
+  .image-modal-bar .modal-size { font-size: .8rem; color: #9a9ca3; margin-left: .5rem; }
+  .image-modal-bar .modal-close { margin-left: auto; }
+  .image-modal-body { flex: 1; min-height: 0; overflow: auto; display: flex; padding: 0 1rem 1rem; }
+  .image-modal-body img { margin: auto; max-width: 100%; max-height: 100%; object-fit: contain; cursor: zoom-in;
+    border-radius: 4px; }
+  .image-modal-body img.actual { max-width: none; max-height: none; cursor: zoom-out; }
+  .images-scroll { overflow-x: auto; scrollbar-color: #3a3d44 #1c1e23; }
+  .images { display: grid; grid-template-columns: repeat(2, var(--img-w, 640px)); gap: 1rem; width: max-content; }
+  .images figure { margin: 0; min-width: 0; }
+  .image-frame { box-sizing: border-box; position: relative; width: 100%; aspect-ratio: var(--tile-ar, 4 / 3); background: #0d0e10;
+    border: 1px solid #2c2f36; border-radius: 6px; overflow: hidden; }
+  .image-frame img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
+  .image-frame .no-crop { position: absolute; inset: 0; min-height: 0; border: 0; border-radius: 0; }
+  .images figcaption { font-size: .75rem; color: #9a9ca3; margin-top: .25rem; }
+  .status { display: inline-block; padding: .1rem .5rem; border-radius: 999px; font-size: .75rem; margin-left: .5rem; }
+  .status.accept { background: #1e4030; color: #6fdc9a; }
+  .status.regenerate { background: #402424; color: #f28b8b; }
+  .status.manual_needed { background: #402f1e; color: #e0b878; }
+  .status.pending { background: #33352f; color: #d8c878; }
+  .decision-row { margin-top: .75rem; display: flex; gap: .5rem; align-items: flex-start; }
+  .notes-col { flex: 1; display: flex; flex-direction: column; gap: .3rem; min-width: 0; }
+  textarea { min-height: 2.5rem; background: #14161a; border: 1px solid #3a3d44; color: #e8e8ea;
+    border-radius: 6px; padding: .5rem; font-family: inherit; font-size: .85rem; resize: vertical; }
+  textarea.input-error { border-color: #e05a5a; box-shadow: 0 0 0 1px #e05a5a; }
+  .notes-error { font-size: .78rem; color: #f28b8b; }
+  .decision-row .btns { display: flex; flex-direction: column; gap: .35rem; }
+  button.accept-btn { background: #1e4030; border: 1px solid #2f6b4a; color: #6fdc9a; }
+  button.regen-btn { background: #402424; border: 1px solid #6b2f2f; color: #f28b8b; }
+  button.manual-btn { background: #402f1e; border: 1px solid #6b4f2f; color: #e0b878; }
+  button.anchor-toggle-btn { background: #1e2f40; border: 1px solid #2f4f6b; color: #78b8e0; }
+  .decision-row button { border-radius: 6px; padding: .4rem .75rem; cursor: pointer; font-size: .8rem; }
+  .notes-log { font-size: .78rem; color: #9a9ca3; margin-top: .5rem; }
+  .notes-log div { margin-bottom: .2rem; }
+  .anchor-panel { margin-top: .75rem; padding: .75rem; background: #14161a; border: 1px solid #2c2f36;
+    border-radius: 8px; }
+  .anchor-instructions { font-size: .8rem; color: #9a9ca3; margin-bottom: .5rem; }
+  .anchor-panel { overflow-x: auto; }
+  .anchor-images { display: grid; grid-template-columns: repeat(2, var(--img-w, 640px)); gap: 1rem; width: max-content; }
+  .anchor-image-wrap { position: relative; min-width: 0; }
+  .anchor-image { display: block; width: 100%; height: auto; border-radius: 6px; border: 1px solid #2c2f36;
+    cursor: crosshair; }
+  .anchor-marker { position: absolute; width: 18px; height: 18px; margin-left: -9px; margin-top: -9px;
+    border: 2px solid #ff5050; border-radius: 50%; pointer-events: none; box-shadow: 0 0 0 2px rgba(0,0,0,.5); }
+  .anchor-caption { font-size: .75rem; color: #9a9ca3; margin-top: .25rem; }
+  .anchor-box-overlay { position: absolute; pointer-events: none; box-sizing: border-box;
+    border: 2px solid #3fae6a; background: rgba(63,174,106,.15); }
+  .anchor-box-overlay.partial { border: 2px dashed #e0b45a; background: rgba(224,180,90,.15); }
+  .anchor-box-overlay.clipped { border: 2px dashed #e05a5a; background: rgba(224,90,90,.15); }
+  .anchor-mode-bar { display: flex; gap: .5rem; margin-bottom: .6rem; }
+  .anchor-mode-bar button { background: #1a1d22; border: 1px solid #2c2f36; color: #9a9ca3; border-radius: 6px;
+    padding: .3rem .7rem; cursor: pointer; font-size: .8rem; }
+  .anchor-mode-bar button.active { background: #1e2f40; border-color: #2f4f6b; color: #78b8e0; }
+  .anchor-stage { position: relative; overflow: hidden; border-radius: 6px; border: 1px solid #2c2f36;
+    cursor: grab; touch-action: none; outline: none; }
+  .anchor-stage:focus-visible { border-color: #78b8e0; }
+  .anchor-stage.dragging { cursor: grabbing; }
+  .anchor-stage img.anchor-base { display: block; width: 100%; height: auto; user-select: none; }
+  .anchor-tile-overlay { position: absolute; pointer-events: none; user-select: none; box-sizing: border-box;
+    border: 2px solid #e0b45a; opacity: .5; }
+  .anchor-crop-canvas { display: block; width: 100%; height: auto; border-radius: 6px; border: 1px solid #2c2f36;
+    background: #0d0e10; margin-top: .5rem; }
+  .anchor-controls { display: flex; align-items: center; gap: .75rem; font-size: .8rem; color: #9a9ca3;
+    margin-bottom: .5rem; flex-wrap: wrap; }
+  .anchor-status { margin-top: .5rem; font-size: .8rem; color: #9a9ca3; min-height: 1.1rem; }
+  .anchor-status.ok { color: #6fdc9a; }
+  .anchor-status.error { color: #f28b8b; }
+  .anchor-apply-btn { margin-top: .75rem; background: #1e2f40; border: 1px solid #2f4f6b; color: #78b8e0;
+    border-radius: 6px; padding: .4rem .75rem; cursor: pointer; font-size: .8rem; }
+  .anchor-apply-btn:disabled { opacity: .5; cursor: default; }
+  .reprocess-bar { display: flex; align-items: center; gap: .75rem; margin-bottom: 1rem; }
+  #reprocessBtn { background: #24262c; border: 1px solid #3a3d44; color: #c8c8cc; padding: .4rem .85rem;
+    border-radius: 6px; cursor: pointer; font-size: .85rem; }
+  #reprocessBtn:disabled { opacity: .6; cursor: default; }
+  #reprocessStatus, #resetStatus { font-size: .8rem; color: #9a9ca3; }
+  #resetBtn { background: #24262c; border: 1px solid #3a3d44; color: #c8c8cc; padding: .4rem .85rem;
+    border-radius: 6px; cursor: pointer; font-size: .85rem; }
+  #resetBtn.confirming { background: #402424; border-color: #6b2f2f; color: #f28b8b; }
+  #imgFit { background: #24262c; border: 1px solid #3a3d44; color: #c8c8cc; border-radius: 6px;
+    padding: .2rem .55rem; cursor: pointer; font-size: .8rem; }
+  .size-control { font-size: .8rem; color: #9a9ca3; display: flex; align-items: center; gap: .4rem; margin-left: auto; }
+  @media (max-width: 820px) {
+  }
+</style>
+</head>
+<body>
+<h1>MagniSynth Crop Review</h1>
+<div class="reprocess-bar">
+  <button id="reprocessBtn">Reprocess flagged pairs</button>
+  <span id="reprocessStatus"></span>
+  <button id="resetBtn">Reset all…</button>
+  <span id="resetStatus"></span>
+  <label class="size-control" for="imgWidth">Image size
+    <input type="range" id="imgWidth" min="320" max="1600" step="10" value="640">
+    <span id="imgWidthLabel"></span>
+    <button id="imgFit" type="button">Fit</button></label>
+</div>
+<div class="filters" id="filters"></div>
+<div id="cards"></div>
+<script>
+const FILTERS = ["all", "pending", "accept", "regenerate", "manual_needed"];
+let currentFilter = "all";
+let queue = [];
+
+function statusLabel(d) {
+  if (!d) return "pending";
+  return d;
+}
+
+async function loadQueue() {
+  const res = await fetch("/api/queue");
+  queue = await res.json();
+  render();
+}
+
+function makeFilters() {
+  const el = document.getElementById("filters");
+  el.innerHTML = "";
+  for (const f of FILTERS) {
+    const btn = document.createElement("button");
+    btn.textContent = f;
+    if (f === currentFilter) btn.classList.add("active");
+    btn.onclick = () => { currentFilter = f; render(); };
+    el.appendChild(btn);
+  }
+}
+
+// Pairs where an independent SIFT fit disagrees with the template-matching
+// position are the likeliest wrong crops, so they surface first. Array
+// sort is stable, so order within each group is unchanged.
+function sortDisagreementsFirst(items) {
+  const rank = i => (i.sift_agreement === "disagree" ? 0 : 1);
+  return items.slice().sort((a, b) => rank(a) - rank(b));
+}
+
+function describeOverhang(item) {
+  const parts = [];
+  const x = item.out_of_frame_overhang_x || 0;
+  const y = item.out_of_frame_overhang_y || 0;
+  if (x) parts.push(`${Math.abs(x)}px past the ${x > 0 ? "right" : "left"} edge`);
+  if (y) parts.push(`${Math.abs(y)}px past the ${y > 0 ? "bottom" : "top"} edge`);
+  return parts.join(", ") || "past the frame edge";
+}
+
+function verifyBadge(item) {
+  let cls = null;
+  let text = "";
+  if (item.status === "out_of_frame") {
+    cls = "out_of_frame";
+    text = `out of frame: ${describeOverhang(item)}`;
+  } else if (item.sift_agreement === "disagree" || item.sift_agreement === "agree") {
+    cls = item.sift_agreement;
+    const verb = item.sift_agreement === "agree" ? "agrees" : "disagrees";
+    text = `SIFT ${verb} (dx ${item.sift_dx}, dy ${item.sift_dy} px, ${item.sift_inliers} inliers)`;
+  }
+  if (!cls) return null;
+  const badge = document.createElement("span");
+  badge.className = "verify-badge " + cls;
+  badge.textContent = text;
+  return badge;
+}
+
+// Unit O: where the neighbour-tile layout says this tile sits on the low-mag
+// frame. A suggestion only -- compared with the current crop so a large
+// disagreement is visible at a glance.
+const LAYOUT_AGREE_PX = 40;
+
+function currentOrigin(item) {
+  const box = item.intended_box || item.crop_box;
+  return box ? { x: box.x_min, y: box.y_min } : null;
+}
+
+function layoutBadge(item) {
+  if (item.layout_x === null || item.layout_x === undefined) return null;
+  const badge = document.createElement("span");
+  const here = currentOrigin(item);
+  const dist = here ? Math.hypot(item.layout_x - here.x, item.layout_y - here.y) : null;
+  if (dist !== null && dist <= LAYOUT_AGREE_PX) {
+    badge.className = "verify-badge agree";
+    badge.textContent = `Layout agrees (${Math.round(dist)}px)`;
+  } else {
+    badge.className = "verify-badge disagree";
+    badge.textContent = dist === null
+      ? `Layout suggests (${item.layout_x}, ${item.layout_y})`
+      : `Layout suggests (${item.layout_x}, ${item.layout_y}), ${Math.round(dist)}px from this crop`;
+  }
+  badge.title = `Placed from how neighbouring tiles overlap; ${item.layout_agreeing_tiles} in-frame tiles vouch for it. Open Manual anchor to start from it.`;
+  return badge;
+}
+
+function noCropFigure(item) {
+  const fig = document.createElement("figure");
+  const box = document.createElement("div");
+  box.className = "no-crop";
+  box.textContent =
+    "No crop: this tile extends past the low-mag frame (" + describeOverhang(item) + "), " +
+    "so the automatic pass wrote no crop. Place it by hand with Manual anchor (only the part inside the frame is cropped), or leave it out.";
+  const frame = document.createElement("div");
+  frame.className = "image-frame";
+  frame.appendChild(box);
+  fig.appendChild(frame);
+  const cap = document.createElement("figcaption");
+  cap.textContent = "algorithm crop";
+  fig.appendChild(cap);
+  return fig;
+}
+
+function render() {
+  makeFilters();
+  const container = document.getElementById("cards");
+  container.innerHTML = "";
+  const items = sortDisagreementsFirst(
+    queue.filter(i => currentFilter === "all" || statusLabel(i.decision) === currentFilter)
+  );
+  for (const item of items) {
+    container.appendChild(renderCard(item));
+  }
+}
+
+function renderCard(item) {
+  const card = document.createElement("div");
+  card.className = "card";
+  card.dataset.pairKey = item.pair_key;  // lets submitDecision find and flash this exact card after render()
+
+  const h2 = document.createElement("h2");
+  h2.textContent = `${item.sample} — ${item.low_mag}x → ${item.high_mag}x`;
+  const badge = document.createElement("span");
+  badge.className = "status " + statusLabel(item.decision);
+  badge.textContent = statusLabel(item.decision);
+  h2.appendChild(badge);
+  const verify = verifyBadge(item);
+  if (verify) h2.appendChild(verify);
+  const layout = layoutBadge(item);
+  if (layout) h2.appendChild(layout);
+  card.appendChild(h2);
+
+  const meta = document.createElement("div");
+  meta.className = "meta";
+  meta.textContent = `${item.high_image}  ·  confidence ${item.confidence?.toFixed(3) ?? "n/a"}  ·  ${item.status}`;
+  card.appendChild(meta);
+
+  const images = document.createElement("div");
+  images.className = "images";
+  const cropSrc = `/images/crop?key=${encodeURIComponent(item.pair_key)}&v=${encodeURIComponent(item.run_id || "")}`;
+  const highSrc = `/images/high?key=${encodeURIComponent(item.pair_key)}`;
+  const views = [];
+  if (item.output_crop_path) views.push({ label: "Algorithm crop", src: cropSrc });
+  views.push({ label: "Real high-mag capture", src: highSrc });
+  images.appendChild(
+    item.output_crop_path
+      ? imgFigure(cropSrc, "algorithm crop", partialPlacement(item), () => openImageModal(views, 0))
+      : noCropFigure(item)
+  );
+  const highFigure = imgFigure(highSrc, "real high-mag capture", null, () => openImageModal(views, views.length - 1));
+  // The real capture's own proportions set the frame both figures share.
+  const highImg = highFigure.querySelector("img");
+  highImg.addEventListener("load", () => {
+    if (highImg.naturalWidth) images.style.setProperty("--tile-ar", `${highImg.naturalWidth} / ${highImg.naturalHeight}`);
+  });
+  images.appendChild(highFigure);
+  const scroller = document.createElement("div");
+  scroller.className = "images-scroll";
+  scroller.appendChild(images);
+  card.appendChild(scroller);
+
+  if (item.notes) {
+    const notesLog = document.createElement("div");
+    notesLog.className = "notes-log";
+    const label = document.createElement("div");
+    label.textContent = "Last note:";
+    notesLog.appendChild(label);
+    const noteText = document.createElement("div");
+    noteText.textContent = item.notes;  // textContent, never innerHTML -- notes are untrusted free text
+    notesLog.appendChild(noteText);
+    card.appendChild(notesLog);
+  }
+
+  const row = document.createElement("div");
+  row.className = "decision-row";
+
+  const notesCol = document.createElement("div");
+  notesCol.className = "notes-col";
+  const textarea = document.createElement("textarea");
+  textarea.placeholder = "Notes (required for Regenerate / Manual needed)";
+  notesCol.appendChild(textarea);
+  const notesError = document.createElement("div");
+  notesError.className = "notes-error";
+  notesError.hidden = true;
+  notesCol.appendChild(notesError);
+  textarea.addEventListener("input", () => clearNotesRequired(textarea, notesError));
+  row.appendChild(notesCol);
+
+  const btns = document.createElement("div");
+  btns.className = "btns";
+  const allBtns = [];
+  const acceptBtn = document.createElement("button");
+  acceptBtn.className = "accept-btn";
+  acceptBtn.textContent = "Accept";
+  acceptBtn.onclick = () => submitDecision(item, "accept", textarea.value, allBtns);
+  const regenBtn = document.createElement("button");
+  regenBtn.className = "regen-btn";
+  regenBtn.textContent = "Regenerate";
+  regenBtn.onclick = () => {
+    if (!textarea.value.trim()) {
+      showNotesRequired(textarea, notesError, "Notes required before Regenerate — why did this fail?");
+      return;
+    }
+    submitDecision(item, "regenerate", textarea.value, allBtns);
+  };
+  const manualBtn = document.createElement("button");
+  manualBtn.className = "manual-btn";
+  manualBtn.textContent = "Manual needed";
+  manualBtn.onclick = () => {
+    if (!textarea.value.trim()) {
+      showNotesRequired(textarea, notesError, "Notes required before Manual needed — what does it need?");
+      return;
+    }
+    submitDecision(item, "manual_needed", textarea.value, allBtns);
+  };
+  // An out_of_frame pair has no crop: Accept has nothing to accept and
+  // Regenerate is a no-op. Only "Manual needed" applies -- plus the manual
+  // anchor button below, since a partial crop can still be placed by hand.
+  const actionable = item.status === "out_of_frame" ? [manualBtn] : [acceptBtn, regenBtn, manualBtn];
+  allBtns.push(...actionable);
+  for (const b of actionable) btns.appendChild(b);
+  row.appendChild(btns);
+  card.appendChild(row);
+
+  const anchorToggleBtn = document.createElement("button");
+  anchorToggleBtn.className = "anchor-toggle-btn";
+  anchorToggleBtn.textContent = "Manual anchor…";
+  anchorToggleBtn.onclick = () => toggleAnchorPanel(item, card);
+  card.appendChild(anchorToggleBtn);
+
+  return card;
+}
+
+function showNotesRequired(textarea, notesError, message) {
+  // A placeholder-text swap alone is invisible once the box has any
+  // content and easy to miss even when it's empty -- this is the actual
+  // fix for "clicking Manual needed did nothing": a persistent, visibly
+  // colored inline message plus a highlighted textarea border, cleared
+  // only once the operator starts typing (clearNotesRequired below).
+  notesError.textContent = message;
+  notesError.hidden = false;
+  textarea.classList.add("input-error");
+  textarea.focus();
+}
+
+function clearNotesRequired(textarea, notesError) {
+  notesError.hidden = true;
+  textarea.classList.remove("input-error");
+}
+
+// Every figure is a frame of the same height as its partner. A partial crop
+// is shown WHOLE (never padded or stretched): its frame is narrower by the
+// share of the tile that exists, so it stays at the same scale as the tile.
+function imgFigure(src, caption, partial, onOpen) {
+  const fig = document.createElement("figure");
+  const frame = document.createElement("div");
+  frame.className = "image-frame";
+  if (partial) {
+    frame.classList.add("partial-crop");
+    frame.style.width = `${partial.widthPct}%`;
+    frame.style.aspectRatio = partial.aspect;
+  }
+  const img = document.createElement("img");
+  img.src = src;
+  img.loading = "lazy";
+  img.alt = caption;
+  if (onOpen) img.addEventListener("click", onOpen);
+  frame.appendChild(img);
+  fig.appendChild(frame);
+  const cap = document.createElement("figcaption");
+  cap.textContent = partial ? `${caption} (partial: ${Math.round(partial.areaPct)}% of the tile exists)` : caption;
+  fig.appendChild(cap);
+  return fig;
+}
+
+// --- Full-resolution image viewer ---------------------------------------
+// Clicking an image opens it at native resolution (?full=1) in a modal that
+// fits the screen; clicking the image toggles 100% (scroll to pan). Left/
+// Right (or the tabs) switch between the pair's images; Esc or a click on
+// the backdrop closes and returns focus to where it was.
+let imageModal = null;
+
+function buildImageModal() {
+  const root = document.createElement("div");
+  root.className = "image-modal";
+  root.hidden = true;
+  root.setAttribute("role", "dialog");
+  root.setAttribute("aria-modal", "true");
+  root.setAttribute("aria-label", "Image viewer");
+  const bar = document.createElement("div");
+  bar.className = "image-modal-bar";
+  const tabs = document.createElement("span");
+  const size = document.createElement("span");
+  size.className = "modal-size";
+  const closeBtn = document.createElement("button");
+  closeBtn.className = "modal-close";
+  closeBtn.textContent = "Close (Esc)";
+  bar.appendChild(tabs);
+  bar.appendChild(size);
+  bar.appendChild(closeBtn);
+  const body = document.createElement("div");
+  body.className = "image-modal-body";
+  const img = document.createElement("img");
+  body.appendChild(img);
+  root.appendChild(bar);
+  root.appendChild(body);
+  document.body.appendChild(root);
+
+  const state = { views: [], index: 0, returnFocus: null };
+  const show = index => {
+    state.index = (index + state.views.length) % state.views.length;
+    const view = state.views[state.index];
+    img.classList.remove("actual");
+    size.textContent = "Loading…";
+    img.src = view.src + "&full=1";
+    img.alt = view.label;
+    [...tabs.children].forEach((btn, i) => btn.classList.toggle("active", i === state.index));
+  };
+  img.addEventListener("load", () => {
+    size.textContent = `${img.naturalWidth}×${img.naturalHeight} px · click the image for 100%`;
+  });
+  img.addEventListener("click", () => img.classList.toggle("actual"));
+  body.addEventListener("click", e => { if (e.target === body) closeImageModal(); });
+  closeBtn.addEventListener("click", closeImageModal);
+  document.addEventListener("keydown", e => {
+    if (root.hidden) return;
+    if (e.key === "Escape") closeImageModal();
+    else if (e.key === "ArrowLeft") show(state.index - 1);
+    else if (e.key === "ArrowRight") show(state.index + 1);
+  });
+  root.open = (views, index) => {
+    state.views = views;
+    state.returnFocus = document.activeElement;
+    tabs.innerHTML = "";
+    views.forEach((view, i) => {
+      const btn = document.createElement("button");
+      btn.textContent = view.label;
+      btn.onclick = () => show(i);
+      tabs.appendChild(btn);
+    });
+    root.hidden = false;
+    show(index);
+    closeBtn.focus();
+  };
+  root.close = () => {
+    root.hidden = true;
+    img.removeAttribute("src");
+    if (state.returnFocus && state.returnFocus.focus) state.returnFocus.focus();
+  };
+  return root;
+}
+
+function openImageModal(views, index) {
+  if (!imageModal) imageModal = buildImageModal();
+  imageModal.open(views, index);
+}
+
+function closeImageModal() {
+  if (imageModal) imageModal.close();
+}
+
+// Share of the full tile a partial crop covers, for sizing its frame.
+function partialPlacement(item) {
+  const tile = item.intended_box;
+  const crop = item.crop_box;
+  if (!tile || !crop) return null;
+  const tw = tile.x_max - tile.x_min + 1;
+  const th = tile.y_max - tile.y_min + 1;
+  const cw = crop.x_max - crop.x_min + 1;
+  const ch = crop.y_max - crop.y_min + 1;
+  return { widthPct: cw / tw * 100, aspect: `${cw} / ${ch}`, areaPct: (cw * ch) / (tw * th) * 100 };
+}
+
+async function submitDecision(item, decision, notes, allBtns) {
+  // Immediate feedback before the network round-trip even starts -- with
+  // ~140 items on the page, waiting for a full re-render with no signal
+  // in between is exactly what made this feel like "nothing happened".
+  const clickedBtn = allBtns.find(b =>
+    (decision === "accept" && b.classList.contains("accept-btn")) ||
+    (decision === "regenerate" && b.classList.contains("regen-btn")) ||
+    (decision === "manual_needed" && b.classList.contains("manual-btn"))
+  );
+  const originalText = clickedBtn.textContent;
+  for (const b of allBtns) b.disabled = true;
+  clickedBtn.textContent = "Saving…";
+
+  try {
+    const res = await fetch("/api/review", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pair_key: item.pair_key, decision, notes: notes || null }),
+    });
+    if (!res.ok) {
+      throw new Error(`server responded ${res.status}`);
+    }
+    const saved = await res.json();
+    // Update this one item in place rather than re-fetching the whole
+    // queue and rebuilding every card -- avoids tearing down ~140 cards
+    // (and their images) for a single click, and lets flashCard find the
+    // card again immediately after render() without a network round-trip.
+    const idx = queue.findIndex(q => q.pair_key === item.pair_key);
+    if (idx !== -1) {
+      queue[idx] = { ...queue[idx], decision: saved.decision, notes: saved.notes, reviewed_at: saved.reviewed_at };
+    }
+    render();
+    flashCard(item.pair_key, decision);
+  } catch (err) {
+    alert("Could not save this decision -- is the review app still running?\\n\\n" + err.message);
+    for (const b of allBtns) b.disabled = false;
+    clickedBtn.textContent = originalText;
+  }
+}
+
+function flashCard(pairKey, decision) {
+  const el = document.querySelector(`[data-pair-key="${CSS.escape(pairKey)}"]`);
+  if (!el) return;
+  el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  const flashClass = decision === "regenerate" ? "flash-regenerate"
+    : decision === "manual_needed" ? "flash-manual"
+    : "flash-accept";
+  el.classList.add(flashClass);
+  setTimeout(() => el.classList.remove(flashClass), 900);
+}
+
+// --- Manual anchor override --------------------------------------------
+// Two clicks (low-mag image, then high-mag image) on the SAME real-world
+// point, same idea as the MATLAB reference script's ginput(1)-twice
+// workflow. Coordinates are computed from getBoundingClientRect() -- the
+// actual on-screen rendered box -- never the event target's own natural
+// pixel size: CSS (width:100% here) can stretch the server-resized
+// preview past its own intrinsic pixel size, and a child-element offset
+// is unreliable when the click event's target isn't exactly the <img>
+// element itself.
+
+function toggleAnchorPanel(item, card) {
+  const existing = card.querySelector(".anchor-panel");
+  if (existing) {
+    existing.remove();
+    return;
+  }
+  // Keep the UI simple: only one anchor panel open across the whole page.
+  document.querySelectorAll(".anchor-panel").forEach(el => el.remove());
+
+  const panel = document.createElement("div");
+  panel.className = "anchor-panel";
+
+  const clickBody = document.createElement("div");
+  const instructions = document.createElement("div");
+  instructions.className = "anchor-instructions";
+  instructions.textContent =
+    "Click the SAME real-world point on both images -- low-mag first, then high-mag. " +
+    "The box shows the crop this pair of clicks would produce.";
+  clickBody.appendChild(instructions);
+
+  const state = { low: null, high: null };
+  const applyBtn = document.createElement("button");
+  applyBtn.className = "anchor-apply-btn";
+  applyBtn.textContent = "Apply anchor";
+  applyBtn.disabled = true;
+
+  const status = document.createElement("div");
+  status.className = "anchor-status";
+  status.textContent = "Click a point on each image.";
+
+  // Only the newest preview request may update the UI: a slow earlier
+  // response arriving after a later click must not overwrite it.
+  let previewSeq = 0;
+  let lastPreview = null;
+
+  const imagesRow = document.createElement("div");
+  imagesRow.className = "anchor-images";
+  const lowWrap = makeAnchorImage(
+    `/images/low?key=${encodeURIComponent(item.pair_key)}`, "low-mag (click 1)",
+    click => { state.low = click; refreshPreview(); },
+  );
+  const highWrap = makeAnchorImage(
+    `/images/high?key=${encodeURIComponent(item.pair_key)}`, "high-mag (click 2)",
+    click => { state.high = click; refreshPreview(); },
+  );
+  imagesRow.appendChild(lowWrap);
+  imagesRow.appendChild(highWrap);
+  clickBody.appendChild(imagesRow);
+  clickBody.appendChild(status);
+
+  function setStatus(text, kind) {
+    status.textContent = text;
+    status.className = "anchor-status" + (kind ? " " + kind : "");
+  }
+
+  async function refreshPreview() {
+    lowWrap.hideBox();
+    lastPreview = null;
+    applyBtn.disabled = true;
+    if (!(state.low && state.high)) {
+      setStatus("Click the same point on the other image.", "");
+      return;
+    }
+    const seq = ++previewSeq;
+    setStatus("Checking crop box…", "");
+    try {
+      const res = await fetch("/api/manual-anchor/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(anchorPayload(item, state)),
+      });
+      if (!res.ok) throw new Error((await res.text()) || `server responded ${res.status}`);
+      const preview = await res.json();
+      if (seq !== previewSeq) return;
+      lastPreview = preview;
+      lowWrap.showBox(preview);
+      applyBtn.disabled = !renderPreviewStatus(preview, setStatus);
+    } catch (err) {
+      if (seq !== previewSeq) return;
+      setStatus("Could not check this crop box: " + err.message, "error");
+    }
+  }
+
+  const onResize = () => {
+    if (!panel.isConnected) {
+      window.removeEventListener("resize", onResize);
+      return;
+    }
+    if (lastPreview) lowWrap.showBox(lastPreview);
+  };
+  window.addEventListener("resize", onResize);
+
+  // After a failed Apply the button may only come back if the CURRENT
+  // preview is still in bounds -- the operator can have re-clicked while
+  // the request was in flight.
+  const canApply = () => Boolean(lastPreview && lastPreview.applicable);
+  applyBtn.onclick = () => submitManualAnchor(() => anchorPayload(item, state), item, panel, applyBtn, setStatus, canApply);
+  clickBody.appendChild(applyBtn);
+
+  const dragBody = buildDragAnchor(item, panel);
+  const modeBar = document.createElement("div");
+  modeBar.className = "anchor-mode-bar";
+  const modes = [["Drag overlay", dragBody], ["Click two points", clickBody]];
+  const modeButtons = modes.map(([label, body]) => {
+    const btn = document.createElement("button");
+    btn.textContent = label;
+    btn.onclick = () => {
+      modeButtons.forEach(b => b.classList.toggle("active", b === btn));
+      modes.forEach(([, other]) => { other.hidden = other !== body; });
+      if (body === dragBody) dragBody.start();
+    };
+    modeBar.appendChild(btn);
+    return btn;
+  });
+  panel.appendChild(modeBar);
+  panel.appendChild(dragBody);
+  panel.appendChild(clickBody);
+  modeButtons[0].click();
+
+  card.appendChild(panel);
+}
+
+function describeOverflow(overflow) {
+  const parts = [];
+  if (overflow.left) parts.push(`${overflow.left}px past the left edge`);
+  if (overflow.top) parts.push(`${overflow.top}px past the top edge`);
+  if (overflow.right) parts.push(`${overflow.right}px past the right edge`);
+  if (overflow.bottom) parts.push(`${overflow.bottom}px past the bottom edge`);
+  return parts.join(", ");
+}
+
+// Writes the server's verdict on a proposed crop into the status line and
+// returns whether Apply may be enabled. Shared by both anchor modes.
+function renderPreviewStatus(preview, setStatus) {
+  if (preview.in_bounds) {
+    const w = preview.box.x_max - preview.box.x_min + 1;
+    const h = preview.box.y_max - preview.box.y_min + 1;
+    setStatus(`Crop fits: ${w}×${h} px at (${preview.box.x_min}, ${preview.box.y_min}). Ready to apply.`, "ok");
+    return true;
+  }
+  if (preview.applicable) {
+    const pct = Math.round(preview.visible_fraction * 100);
+    setStatus(
+      `Partial crop: the tile runs ${describeOverflow(preview.overflow)}, so only ${pct}% of it ` +
+      "exists in the low-mag image. Apply will crop just that part (no padding).", "ok");
+    return true;
+  }
+  setStatus(
+    `Too little of the tile is inside the low-mag image (${Math.round(preview.visible_fraction * 100)}%; ` +
+    `it runs ${describeOverflow(preview.overflow)}). At least 10% must be visible.`, "error");
+  return false;
+}
+
+// --- Drag-to-align mode (Unit Q) ------------------------------------------
+// The real high-mag image is drawn at tile size (high x scale) over the
+// low-mag image. The operator drags it until features line up; it may hang
+// past any edge (only the part inside the frame is cropped). Position is
+// kept in low-mag SOURCE pixels; display pixels are converted with the
+// stage's current on-screen size, so resizing the window keeps it aligned.
+const DRAG_KEY_STEP_PX = 1;
+const DRAG_SHIFT_MULTIPLIER = 10;
+const DRAG_PREVIEW_DEBOUNCE_MS = 120;
+
+function buildDragAnchor(item, panel) {
+  const body = document.createElement("div");
+  const instructions = document.createElement("div");
+  instructions.className = "anchor-instructions";
+  instructions.textContent =
+    "Drag the translucent high-mag tile over the low-mag image until the features line up. " +
+    "Click the image first, then use the arrow keys to nudge (Shift = x10). " +
+    "The tile may hang past an edge; only the part inside the frame is cropped.";
+  body.appendChild(instructions);
+
+  const controls = document.createElement("div");
+  controls.className = "anchor-controls";
+  const opacityLabel = document.createElement("label");
+  opacityLabel.textContent = "Overlay opacity ";
+  const opacity = document.createElement("input");
+  opacity.type = "range";
+  opacity.className = "anchor-opacity";
+  opacity.id = "opacity-" + item.pair_key.slice(0, 12);
+  opacity.min = "10";
+  opacity.max = "100";
+  opacity.value = "50";
+  opacityLabel.appendChild(opacity);
+  const readout = document.createElement("span");
+  const startNote = document.createElement("span");
+  controls.appendChild(opacityLabel);
+  controls.appendChild(readout);
+  controls.appendChild(startNote);
+  body.appendChild(controls);
+
+  const row = document.createElement("div");
+  row.className = "anchor-images";
+  const leftCol = document.createElement("div");
+  const rightCol = document.createElement("div");
+  leftCol.style.minWidth = "0";
+  rightCol.style.minWidth = "0";
+  row.appendChild(leftCol);
+  row.appendChild(rightCol);
+
+  const stage = document.createElement("div");
+  stage.className = "anchor-stage";
+  stage.tabIndex = 0;
+  const baseImg = document.createElement("img");
+  baseImg.className = "anchor-base";
+  baseImg.draggable = false;
+  baseImg.alt = "low-mag";
+  baseImg.src = `/images/low?key=${encodeURIComponent(item.pair_key)}`;
+  const tile = document.createElement("img");
+  tile.className = "anchor-tile-overlay";
+  tile.draggable = false;
+  tile.alt = "high-mag tile";
+  tile.src = `/images/high?key=${encodeURIComponent(item.pair_key)}`;
+  stage.appendChild(baseImg);
+  stage.appendChild(tile);
+  const leftCap = document.createElement("div");
+  leftCap.className = "anchor-caption";
+  leftCap.textContent = "low-mag with the high-mag tile overlaid (drag it)";
+  leftCol.appendChild(stage);
+  leftCol.appendChild(leftCap);
+
+  const refImg = document.createElement("img");
+  refImg.className = "anchor-image";
+  refImg.style.cursor = "default";
+  refImg.alt = "real high-mag capture";
+  refImg.src = `/images/high?key=${encodeURIComponent(item.pair_key)}`;
+  const cropCanvas = document.createElement("canvas");
+  cropCanvas.className = "anchor-crop-canvas";
+  const rightCap = document.createElement("div");
+  rightCap.className = "anchor-caption";
+  rightCap.textContent = "real high-mag capture (top) vs. the low-mag region under the tile (bottom)";
+  rightCol.appendChild(refImg);
+  rightCol.appendChild(cropCanvas);
+  rightCol.appendChild(rightCap);
+  body.appendChild(row);
+
+  const status = document.createElement("div");
+  status.className = "anchor-status";
+  const applyBtn = document.createElement("button");
+  applyBtn.className = "anchor-apply-btn";
+  applyBtn.textContent = "Apply placement";
+  applyBtn.disabled = true;
+  body.appendChild(status);
+  body.appendChild(applyBtn);
+
+  function setStatus(text, kind) {
+    status.textContent = text;
+    status.className = "anchor-status" + (kind ? " " + kind : "");
+  }
+
+  // state: origin in low-mag source pixels plus the sizes the server reported.
+  const state = { x: null, y: null, lowW: 0, lowH: 0, tileW: 0, tileH: 0 };
+  let started = false;
+  let previewSeq = 0;
+  let previewTimer = null;
+  let lastPreview = null;
+
+  const scaleX = () => baseImg.getBoundingClientRect().width / state.lowW;
+  const scaleY = () => baseImg.getBoundingClientRect().height / state.lowH;
+
+  function drawCrop() {
+    const ctx = cropCanvas.getContext("2d");
+    const nw = baseImg.naturalWidth;
+    const nh = baseImg.naturalHeight;
+    if (!ctx || !nw || !state.tileW) return;
+    // The image element may be a resized copy of the source, so map source
+    // pixels to natural pixels before sampling.
+    const kx = nw / state.lowW;
+    const ky = nh / state.lowH;
+    cropCanvas.width = Math.max(1, Math.round(state.tileW * kx));
+    cropCanvas.height = Math.max(1, Math.round(state.tileH * ky));
+    ctx.fillStyle = "#0d0e10";
+    ctx.fillRect(0, 0, cropCanvas.width, cropCanvas.height);
+    const sx0 = Math.max(0, state.x);
+    const sy0 = Math.max(0, state.y);
+    const sx1 = Math.min(state.lowW, state.x + state.tileW);
+    const sy1 = Math.min(state.lowH, state.y + state.tileH);
+    if (sx1 <= sx0 || sy1 <= sy0) return;
+    ctx.drawImage(
+      baseImg, sx0 * kx, sy0 * ky, (sx1 - sx0) * kx, (sy1 - sy0) * ky,
+      (sx0 - state.x) * kx, (sy0 - state.y) * ky, (sx1 - sx0) * kx, (sy1 - sy0) * ky);
+  }
+
+  function place(x, y) {
+    state.x = Math.round(x);
+    state.y = Math.round(y);
+    const kx = scaleX();
+    const ky = scaleY();
+    tile.style.left = `${state.x * kx}px`;
+    tile.style.top = `${state.y * ky}px`;
+    tile.style.width = `${state.tileW * kx}px`;
+    tile.style.height = `${state.tileH * ky}px`;
+    readout.textContent = `tile origin (${state.x}, ${state.y}) in low-mag pixels`;
+    drawCrop();
+    schedulePreview();
+  }
+
+  function schedulePreview() {
+    previewSeq++;  // any request already in flight is now stale
+    applyBtn.disabled = true;
+    lastPreview = null;
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(refreshPreview, DRAG_PREVIEW_DEBOUNCE_MS);
+  }
+
+  async function fetchPreview(x, y) {
+    const res = await fetch("/api/manual-anchor/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pair_key: item.pair_key, x_min: x, y_min: y }),
+    });
+    if (!res.ok) throw new Error((await res.text()) || `server responded ${res.status}`);
+    return res.json();
+  }
+
+  async function refreshPreview() {
+    const seq = ++previewSeq;
+    try {
+      const preview = await fetchPreview(state.x, state.y);
+      if (seq !== previewSeq) return;
+      lastPreview = preview;
+      applyBtn.disabled = !renderPreviewStatus(preview, setStatus);
+    } catch (err) {
+      if (seq !== previewSeq) return;
+      setStatus("Could not check this placement: " + err.message, "error");
+    }
+  }
+
+  // First use: ask the server for the tile/low sizes (a placement at the
+  // origin is a harmless read-only preview), then start from the algorithm's
+  // own box when it has one, else the frame centre.
+  body.start = async () => {
+    if (started) {
+      // Re-shown after the other mode: sizes may have changed while hidden.
+      if (state.x !== null) place(state.x, state.y);
+      return;
+    }
+    started = true;
+    setStatus("Loading…", "");
+    try {
+      const first = await fetchPreview(0, 0);
+      state.lowW = first.low_width;
+      state.lowH = first.low_height;
+      state.tileW = first.box.x_max - first.box.x_min + 1;
+      state.tileH = first.box.y_max - first.box.y_min + 1;
+      if (!baseImg.complete) await new Promise(resolve => { baseImg.onload = resolve; baseImg.onerror = resolve; });
+      // Start from the neighbour-tile layout suggestion when there is one,
+      // else the algorithm's own box, else the frame centre.
+      const hasLayout = item.layout_x !== null && item.layout_x !== undefined;
+      const guess = item.crop_box;
+      startNote.textContent = hasLayout ? "started at the layout suggestion"
+        : guess ? "started at the algorithm's crop" : "started at the frame centre";
+      place(
+        hasLayout ? item.layout_x : guess ? guess.x_min : (state.lowW - state.tileW) / 2,
+        hasLayout ? item.layout_y : guess ? guess.y_min : (state.lowH - state.tileH) / 2);
+    } catch (err) {
+      started = false;
+      setStatus("Could not load this pair: " + err.message, "error");
+    }
+  };
+
+  opacity.oninput = () => { tile.style.opacity = String(Number(opacity.value) / 100); };
+
+  let drag = null;
+  stage.addEventListener("pointerdown", e => {
+    if (!started || state.x === null) return;
+    stage.setPointerCapture(e.pointerId);
+    stage.classList.add("dragging");
+    stage.focus();
+    drag = { px: e.clientX, py: e.clientY, x: state.x, y: state.y };
+    e.preventDefault();
+  });
+  stage.addEventListener("pointermove", e => {
+    if (!drag) return;
+    place(drag.x + (e.clientX - drag.px) / scaleX(), drag.y + (e.clientY - drag.py) / scaleY());
+  });
+  const endDrag = () => { drag = null; stage.classList.remove("dragging"); };
+  stage.addEventListener("pointerup", endDrag);
+  stage.addEventListener("pointercancel", endDrag);
+  stage.addEventListener("keydown", e => {
+    const dir = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+    if (!dir || state.x === null) return;
+    const step = DRAG_KEY_STEP_PX * (e.shiftKey ? DRAG_SHIFT_MULTIPLIER : 1) * Math.max(1, Math.round(1 / scaleX()));
+    place(state.x + dir[0] * step, state.y + dir[1] * step);
+    e.preventDefault();
+  });
+  const onResize = () => {
+    if (!panel.isConnected) {
+      window.removeEventListener("resize", onResize);
+      return;
+    }
+    // A hidden stage measures 0x0; re-placing then would collapse the tile.
+    if (state.x !== null && baseImg.getBoundingClientRect().width > 0) place(state.x, state.y);
+  };
+  window.addEventListener("resize", onResize);
+  baseImg.addEventListener("load", () => { if (state.x !== null) drawCrop(); });
+
+  const canApply = () => Boolean(lastPreview && lastPreview.applicable);
+  applyBtn.onclick = () => submitManualAnchor(
+    () => ({ pair_key: item.pair_key, x_min: state.x, y_min: state.y }), item, panel, applyBtn, setStatus, canApply);
+  return body;
+}
+
+function anchorPayload(item, state) {
+  return {
+    pair_key: item.pair_key,
+    low_click_x: state.low.x, low_click_y: state.low.y,
+    low_display_width: state.low.width, low_display_height: state.low.height,
+    high_click_x: state.high.x, high_click_y: state.high.y,
+    high_display_width: state.high.width, high_display_height: state.high.height,
+  };
+}
+
+function makeAnchorImage(src, caption, onClick) {
+  const wrap = document.createElement("div");
+  wrap.className = "anchor-image-wrap";
+  const img = document.createElement("img");
+  img.className = "anchor-image";
+  img.src = src;
+  img.alt = caption;
+  const marker = document.createElement("div");
+  marker.className = "anchor-marker";
+  marker.hidden = true;
+  const overlay = document.createElement("div");
+  overlay.className = "anchor-box-overlay";
+  overlay.hidden = true;
+  img.addEventListener("click", e => {
+    const rect = img.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    marker.style.left = `${x}px`;
+    marker.style.top = `${y}px`;
+    marker.hidden = false;
+    onClick({ x, y, width: rect.width, height: rect.height });
+  });
+  wrap.appendChild(img);
+  wrap.appendChild(overlay);
+  wrap.appendChild(marker);
+  const cap = document.createElement("div");
+  cap.className = "anchor-caption";
+  cap.textContent = caption;
+  wrap.appendChild(cap);
+  // Draws a source-pixel crop box over the image, converted to the image's
+  // current on-screen size and clamped to the visible image so a box that
+  // runs past an edge still shows where it lands.
+  wrap.showBox = preview => {
+    const rect = img.getBoundingClientRect();
+    const sx = rect.width / preview.low_width;
+    const sy = rect.height / preview.low_height;
+    const left = Math.max(0, preview.box.x_min * sx);
+    const top = Math.max(0, preview.box.y_min * sy);
+    const right = Math.min(rect.width, (preview.box.x_max + 1) * sx);
+    const bottom = Math.min(rect.height, (preview.box.y_max + 1) * sy);
+    overlay.style.left = `${left}px`;
+    overlay.style.top = `${top}px`;
+    overlay.style.width = `${Math.max(0, right - left)}px`;
+    overlay.style.height = `${Math.max(0, bottom - top)}px`;
+    overlay.classList.toggle("partial", !preview.in_bounds && preview.applicable);
+    overlay.classList.toggle("clipped", !preview.applicable);
+    overlay.hidden = false;
+  };
+  wrap.hideBox = () => { overlay.hidden = true; };
+  return wrap;
+}
+
+async function submitManualAnchor(getPayload, item, panel, applyBtn, setStatus, canApply) {
+  applyBtn.disabled = true;
+  const originalText = applyBtn.textContent;
+  applyBtn.textContent = "Applying…";
+  try {
+    const res = await fetch("/api/manual-anchor", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(getPayload()),
+    });
+    if (!res.ok) {
+      const detail = await res.text();
+      throw new Error(detail || `server responded ${res.status}`);
+    }
+    panel.remove();
+    await loadQueue();
+    flashCard(item.pair_key);
+  } catch (err) {
+    // If the operator re-clicked mid-request, the newer preview's message
+    // (e.g. why the crop clips) is the relevant one -- don't overwrite it.
+    if (canApply()) setStatus("Could not apply this anchor: " + err.message, "error");
+    applyBtn.disabled = !canApply();
+    applyBtn.textContent = originalText;
+  }
+}
+
+// --- Reprocess flagged (Regenerate) pairs -------------------------------
+
+async function runReprocess() {
+  const btn = document.getElementById("reprocessBtn");
+  const status = document.getElementById("reprocessStatus");
+  const originalText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Reprocessing…";
+  status.textContent = "";
+  try {
+    const res = await fetch("/api/reprocess", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    if (!res.ok) {
+      throw new Error(`server responded ${res.status}`);
+    }
+    const summary = await res.json();
+    status.textContent = summary.reprocessed_count === 0
+      ? "No pairs are currently flagged Regenerate."
+      : `Reprocessed ${summary.reprocessed_count} pair(s): ${summary.changed_count} changed, ` +
+        `${summary.auto_marked_manual_needed} unchanged (registration is deterministic) and marked Manual needed.`;
+    await loadQueue();
+  } catch (err) {
+    status.textContent = "Reprocess failed -- is the review app still running?";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = originalText;
+  }
+}
+
+// Reset every pair to pending. Two-step (click, then confirm within a few
+// seconds) with inline feedback instead of a modal; history is kept.
+const RESET_CONFIRM_MS = 5000;
+let resetConfirmTimer = null;
+
+async function runReset() {
+  const btn = document.getElementById("resetBtn");
+  const status = document.getElementById("resetStatus");
+  if (!btn.classList.contains("confirming")) {
+    btn.classList.add("confirming");
+    btn.textContent = "Click again to confirm";
+    status.textContent = "This returns every reviewed pair to pending (crops are kept).";
+    resetConfirmTimer = setTimeout(() => {
+      btn.classList.remove("confirming");
+      btn.textContent = "Reset all…";
+      status.textContent = "";
+    }, RESET_CONFIRM_MS);
+    return;
+  }
+  clearTimeout(resetConfirmTimer);
+  btn.classList.remove("confirming");
+  btn.disabled = true;
+  btn.textContent = "Resetting…";
+  try {
+    const res = await fetch("/api/reset", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}),
+    });
+    if (!res.ok) throw new Error(`server responded ${res.status}`);
+    const { reset_count } = await res.json();
+    status.textContent = reset_count === 0 ? "Nothing to reset: every pair is already pending."
+      : `Reset ${reset_count} pair(s) to pending.`;
+    await loadQueue();
+  } catch (err) {
+    status.textContent = "Reset failed: " + err.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Reset all…";
+  }
+}
+
+document.getElementById("resetBtn").onclick = runReset;
+
+// Image size: the CSS width of each image column. The default fills the
+// window once at load (two columns side by side); after that the width is a
+// fixed CSS size, so browser zoom scales it like any other element. A moved
+// slider is remembered per browser when storage allows; "Fit" re-fits.
+const IMG_W_MIN = 320;
+const IMG_W_MAX = 1600;
+// Card padding + border + the gap between the two columns + room for the
+// vertical scrollbar (absent while the page is still empty at load).
+const CARD_CHROME_PX = 72;
+const widthInput = document.getElementById("imgWidth");
+function applyImageWidth(value) {
+  widthInput.value = String(value);
+  document.documentElement.style.setProperty("--img-w", `${value}px`);
+  document.getElementById("imgWidthLabel").textContent = `${Math.round(value)}px`;
+}
+function fitImageWidth() {
+  const available = document.getElementById("cards").clientWidth - CARD_CHROME_PX;
+  return Math.max(IMG_W_MIN, Math.min(IMG_W_MAX, Math.floor(available / 2)));
+}
+let savedWidth = 0;
+try { savedWidth = Number(localStorage.getItem("imgWidth")); } catch (err) { /* storage unavailable */ }
+applyImageWidth(savedWidth >= IMG_W_MIN && savedWidth <= IMG_W_MAX ? savedWidth : fitImageWidth());
+widthInput.oninput = () => {
+  applyImageWidth(widthInput.value);
+  try { localStorage.setItem("imgWidth", widthInput.value); } catch (err) { /* ignore */ }
+};
+document.getElementById("imgFit").onclick = () => {
+  applyImageWidth(fitImageWidth());
+  try { localStorage.removeItem("imgWidth"); } catch (err) { /* ignore */ }
+};
+
+document.getElementById("reprocessBtn").onclick = runReprocess;
+loadQueue();
+</script>
+</body>
+</html>
+"""
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="MagniSynth crop review app (local, single-operator)")
+    parser.add_argument("output_root")
+    parser.add_argument("input_root")
+    parser.add_argument(
+        "--decisions-path", default=None,
+        help="Defaults to a 'reviews/review_decisions.jsonl' sibling of output_root, "
+             "deliberately outside it so review history survives an output_root rerun.",
+    )
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+
+    output_root_path = Path(args.output_root)
+    decisions_path_arg = (
+        Path(args.decisions_path) if args.decisions_path
+        else output_root_path.parent / "reviews" / "review_decisions.jsonl"
+    )
+    server = run_server(output_root_path, Path(args.input_root), decisions_path_arg, port=args.port)
+    print(f"MagniSynth review app running at http://127.0.0.1:{server.server_port}/  (Ctrl+C to stop)")
+    print(f"Review decisions: {decisions_path_arg}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()

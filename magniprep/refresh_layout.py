@@ -1,0 +1,66 @@
+"""Add neighbour-tile layout suggestions to EXISTING manifests (Unit O).
+
+    python -m magniprep.refresh_layout OUTPUT_ROOT INPUT_ROOT
+
+A full pipeline re-run rewrites every manifest, which would replace your
+manual-anchor records. This only sets `layout_x/layout_y/layout_agreeing_tiles`
+and leaves every other field of every record exactly as it was, so the review
+app can show layout badges (and start the drag overlay at the suggestion) on
+data that already has anchors and decisions. Layout is computed once per
+sample. Run it while the review app is idle: it rewrites manifest files with
+the same read-then-write the app uses, without the app's lock.
+"""
+import argparse
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from magniprep.discovery import discover_samples
+from magniprep.layout import LayoutConfig
+from magniprep.layout_stage import attach_from_layouts, compute_sample_layouts
+from magniprep.manifest import read_manifest_json, write_manifest_csv, write_manifest_json
+from magniprep.review_actions import _load_images_by_level
+
+
+@dataclass(frozen=True)
+class RefreshSummary:
+    samples_laid_out: int
+    records_updated: int
+
+
+def refresh_layout(output_root: Path, input_root: Path, config: LayoutConfig = LayoutConfig()) -> RefreshSummary:
+    output_root, input_root = Path(output_root), Path(input_root)
+    samples = {s.name: s for s in discover_samples(input_root)}
+    laid_out_samples = 0
+    updated = 0
+    for sample_dir in sorted(p for p in output_root.iterdir() if p.is_dir()):
+        sample = samples.get(sample_dir.name)
+        if sample is None:
+            print(f"[refresh_layout] {sample_dir.name}: not found under {input_root}, skipped", file=sys.stderr)
+            continue
+        computed = compute_sample_layouts(sample.name, _load_images_by_level(sample, input_root), config)
+        if computed is None:
+            continue
+        laid_out_samples += 1
+        for manifest_path in sorted(sample_dir.glob("*/manifest.json")):
+            records = read_manifest_json(manifest_path)
+            refreshed = attach_from_layouts(records, sample.name, *computed)
+            if refreshed != records:
+                write_manifest_json(refreshed, manifest_path)
+                write_manifest_csv(refreshed, manifest_path.with_name("manifest_summary.csv"))
+                updated += sum(1 for a, b in zip(records, refreshed) if a != b)
+    return RefreshSummary(samples_laid_out=laid_out_samples, records_updated=updated)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Add layout suggestions to existing manifests")
+    parser.add_argument("output_root", type=Path)
+    parser.add_argument("input_root", type=Path)
+    args = parser.parse_args(argv)
+    summary = refresh_layout(args.output_root, args.input_root)
+    print(f"Laid out {summary.samples_laid_out} sample(s); updated {summary.records_updated} record(s).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
