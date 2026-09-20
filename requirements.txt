@@ -1,0 +1,10 @@
+# Runtime dependencies for magniprep (the pipeline, CLI and review app).
+# Versions are the ones this project was developed and tested with (Python 3.12).
+# Install:  python -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
+numpy==2.5.3
+opencv-python-headless==5.0.0.93
+pillow==12.3.0
+scikit-image==0.26.0
+tifffile==2026.9.15
+click==8.5.0
+tqdm==4.70.1

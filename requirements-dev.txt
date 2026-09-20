@@ -1,0 +1,7 @@
+# Adds test tooling on top of the runtime dependencies.
+# Install:  pip install -r requirements-dev.txt
+# One test also runs `node --check` on the review page's JavaScript, so Node.js should be on PATH.
+-r requirements.txt
+pytest==9.1.1
+pytest-cov==7.1.0
+matplotlib==3.11.2
