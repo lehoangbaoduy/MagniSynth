@@ -15,7 +15,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from magniprep.discovery import discover_samples
+from magniprep.discovery import find_sample
 from magniprep.layout import LayoutConfig
 from magniprep.layout_stage import attach_from_layouts, compute_sample_layouts
 from magniprep.manifest import read_manifest_json, write_manifest_csv, write_manifest_json
@@ -30,19 +30,22 @@ class RefreshSummary:
 
 def refresh_layout(output_root: Path, input_root: Path, config: LayoutConfig = LayoutConfig()) -> RefreshSummary:
     output_root, input_root = Path(output_root), Path(input_root)
-    samples = {s.name: s for s in discover_samples(input_root)}
+    by_sample: dict[str, list[Path]] = {}
+    for manifest_path in sorted(output_root.glob("**/manifest.json")):
+        name = manifest_path.parent.parent.relative_to(output_root).as_posix()
+        by_sample.setdefault(name, []).append(manifest_path)
     laid_out_samples = 0
     updated = 0
-    for sample_dir in sorted(p for p in output_root.iterdir() if p.is_dir()):
-        sample = samples.get(sample_dir.name)
+    for name, manifest_paths in by_sample.items():
+        sample = find_sample(input_root, name)
         if sample is None:
-            print(f"[refresh_layout] {sample_dir.name}: not found under {input_root}, skipped", file=sys.stderr)
+            print(f"[refresh_layout] {name}: not found under {input_root}, skipped", file=sys.stderr)
             continue
         computed = compute_sample_layouts(sample.name, _load_images_by_level(sample, input_root), config)
         if computed is None:
             continue
         laid_out_samples += 1
-        for manifest_path in sorted(sample_dir.glob("*/manifest.json")):
+        for manifest_path in manifest_paths:
             records = read_manifest_json(manifest_path)
             refreshed = attach_from_layouts(records, sample.name, *computed)
             if refreshed != records:

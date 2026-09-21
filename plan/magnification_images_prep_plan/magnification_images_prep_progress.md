@@ -28,11 +28,15 @@
 | Unit M — Per-sample scale calibration | Plan §13 | **Closed — not built (measured, no gain)** |
 | Unit N — Matching pre-processing variants | Plan §13 | **Closed — not built (measured, no reliable gain)** |
 | Unit O — Neighbour-tile layout consistency | Plan §13 | **Done (suggest-only)** |
+| Unit S — Folder selection, structure check, analysis run | Plan §13 | **Built and reviewed; stakeholder sign-off pending** |
+| Unit T — Per-object workspace | Plan §13 | **Built and reviewed; stakeholder sign-off pending** |
 | Documentation & handoff | Phase 8 | Not started |
 
 **Unit grouping note:** the plan's 8 phases are implemented as 6 coherent units, each carried through the full harness-os pipeline (Constitution → Specification → Test Suite → Generate Code → Code Review) as one deliverable rather than invoking the pipeline once per phase. This grouping (Phase 0–1 → Unit A, Phase 2 → Unit B, Phase 3 → Unit C, Phase 4 → Unit D, Phase 5–6 → Unit E, Phase 7 → Unit F) is an implementation-time decision, not specified in the plan; flagging it here per the plan's own instruction to log decisions the plan left open.
 
 **Implementation order note:** Unit B (geometry) is being implemented before Unit A (discovery/ordering), reversing the plan's phase numbering. Rationale: geometry is pure arithmetic with no dependencies on discovery, it is where the MATLAB-parity requirement lives (§5, §10 of the plan), and it is the one place a silent rounding/indexing bug would survive everything built on top of it. Discovery is more code but lower risk, so validating the math first is the better order.
+
+**Git and refresh_layout status:** Nothing is committed to git yet; all Units A–T are in the working tree. Unit O's `refresh_layout` tool has not been run on real `output/` to add layout suggestions to existing manifests — it requires a manual invocation, preserving all manual-anchor and Accept decisions while adding the three layout fields (`layout_x`, `layout_y`, `layout_agreeing_tiles`) to records that lack them. The stakeholder should run `python -m magniprep.refresh_layout output/ magnification\ images/` (after a test run on a scratch copy) before the layout badges appear in the review queue on the real data.
 
 ---
 
@@ -620,6 +624,152 @@ Layout (on a scratch copy after `refresh_layout`) vs labels, hits within 60 px: 
 
 ### Ordering
 L first (it defines "better"), then M, N, O each judged against L; P is independent and small. Every unit: RED tests first, real-data before/after, code review, live check where UI is touched.
+
+---
+
+## Unit S — Folder selection, structure check, analysis run
+
+Status: **Built and reviewed; stakeholder sign-off pending** (517 tests passing).
+
+Trigger: the automated registration pipeline is production-ready and produces valid output, but all entry points until now were command-line driven. To enable integrated human-in-the-loop use — where a human can browse available sample folders, review their structure, pick multiple objects for a batch run, and monitor progress — the pipeline needed a web UI stage preceding the per-pair review queue.
+
+### Requirements (from the stakeholder's request)
+
+1. **Browsing:** restricted to the CLI `--input-root` parameter (security: prevents directory-traversal escape); folder tree displayed with breadcrumbs; sub-folders only (hidden excluded); hard cap at 500 items per level.
+2. **Layout validation:** every folder is inspected (`inspect_folder`) and validated against the expected structure — one lowest-level image at the root (e.g., `5x.bmp`) plus subfolders for higher levels (`10x images/`, `20x/`, etc.) — with problems categorized as errors (blocks run), warnings (allowed but flagged), or info (advisory). Non-conforming folders are visualized with an annotated tree (first 6 files per dir + '… N more') and a structured problem list.
+3. **Multi-selection:** operator can select multiple folders and see tags on each (looks_like_object, already_processed, invalid structure with reason).
+4. **Run initiation:** displays count of distinct objects selected, confirms via a (possibly) new summary screen, and routes to a progress-monitoring screen showing state per object (queued/running/done/reused/failed) and elapsed time.
+5. **Reuse vs. reprocess:** folders with existing `manifest.json`/`manifest_summary.csv` under `output/` are REUSED by default (run_sample overwrites manifests, so reusing preserves manual anchors). Per-object checkboxes offer explicit reprocess; prior manifests are backed up to `<decisions dir>/backups/<run_id>/<name>/<pair>/` before any reprocessing.
+6. **Error isolation:** validation failures are per-folder (status, error list) and do **not** halt the entire UI; a run can be triggered only when every selected folder is valid (no folders with errors); warnings and info do not block.
+
+### Design (files: folder_browser.py, run_manager.py, review_ui_setup.py)
+
+**folder_browser.py**
+
+- `resolve_under(path)` — rejects absolute paths, `..` escapes, NUL bytes, and symlinks that escape the root; raises `PathOutsideRootError`.
+- `browse_folder(root, rel_path)` — returns immediate sub-folders only, hidden excluded, up to 500 items, annotated with `looks_like_object` (heuristic: contains an image file) and `processed` (has manifest under output) flags.
+- `inspect_folder(root, rel_path)` → `FolderInspection` with:
+  - `name` (display name from `rel_path`), `ok` (bool), 
+  - `levels[{magnification, role low_mag|high_mag, source_kind dir|file|mixed, image_count, excluded_count}]` — every magnification found, its structure, file counts.
+  - `problems[{code, severity error|warning|info, message}]` — codes: `no_levels`, `single_level`, `empty_level` (errors, block run); `low_level_multiple_images`, `low_mag_not_root_file`, `high_level_root_file` (warnings); `excluded_images` (info).
+  - `tree(nodes with role low_mag|high_mag|excluded|ignored, first 6 files per dir, '… N more')` — visualized as role-coloured tree in the UI.
+  - `already_processed` (bool) — manifest exists under output.
+- Symlinks pointing outside the root are never followed (tree, discovery, find_sample).
+
+**discovery.py refactored**
+
+- `_discover_folder(root, rel_path)` — new internal helper; core discovery logic per folder.
+- `discover_sample(root, rel_path)` — high-level entry for one folder.
+- `find_sample(root, sample_name)` — locates a sample by name within the root (name = path relative to root, posix format, handles nested folders).
+- Sample names are now **path-relative** (enabling nested folder support, a post-Phase-7 feature). `discover_samples()` unchanged in interface; `refresh_layout` and `reprocess_flagged_pairs` now use manifest-derived names and `find_sample()` instead of depth-1 `discover_samples()`.
+
+**run_manager.py RunManager(input_root, output_root, backup_root, config…, runner=run_sample)**
+
+- `start(objects: list[str], rerun: dict[str, bool])` — validates each object's folder via `inspect_folder`, rejects invalid (raises `InvalidSelectionError` with full `.reports`), dedupes into distinct objects, caps at 200 per run, rejects if already running (raises `RunBusyError`).
+- Objects with existing manifests are REUSED (run_sample overwrites, so explicit rerun backs up prior manifest+summary to `<decisions>/backups/<run_id>/<name>/<pair>/` first).
+- Worker thread per run; sequential object processing; failure isolation (one failed object doesn't halt the rest); terminal state guaranteed in finally block; run state is `failed` only if every runnable object failed.
+- `status()` → `{state: idle|running|done|failed, total, completed, current, elapsed_seconds, objects[{name, state: queued|running|done|reused|failed, error}]}`.
+
+**Routes**
+
+- `GET /api/browse?path=<rel>` → `{folders: [{name, looks_like, processed}, ...], breadcrumbs}`
+- `GET /api/inspect?path=<rel>` → `FolderInspection` (levels, problems, tree, already_processed)
+- `GET /api/run/status` → `RunStatus` (live during run, cached after)
+- `POST /api/run` (payload: `{folders: [rel paths], rerun: {name: bool}}`) → 202 Accepted (request enqueued), 400 (invalid folder structure, includes `.reports`), 409 (RunBusyError)
+- `GET /api/session` → session state (what screen to show: setup/confirm/running/workspace, which run_id is current)
+- **Security:** DNS-rebinding guard on all requests (403 unless Host is `127.0.0.1`/`localhost`/`[::1]` with server port); POST also guards against foreign Origin (403 if request Origin is not listed).
+- **Note:** `/api/run` bypasses `write_lock` (only a same-object rerun concurrent with editing that object could conflict — accepted as a documented limitation).
+
+**review_ui_setup.py (new)**
+
+Raw-string CSS/HTML/JS spliced into the index page by `_splice_setup_flow`. UI screens:
+1. **Setup:** expected-layout diagram, folder browser with breadcrumbs and tags (looks_like_object, already_analysed), chosen-folder chips with layout OK/warnings/doesn't-match, expandable tree + problem list, Run analysis button disabled while any folder invalid.
+2. **Confirm:** 'N distinct objects will be analysed', new vs already-analysed per object, per-object Re-run checkbox, default reuse.
+3. **Running:** spinner, progress bar showing count/total, per-object state line, elapsed time, 1s polling resilient to network errors.
+4. **Workspace:** routes to Unit T's review queue.
+
+Server strings are always injected via textContent (no HTML injection).
+
+### Test plan (RED first)
+
+Synthetic (tmp_path) unit tests: folder structure parsing; problem categorization (errors block, warnings allow, info advisory); object deduplication; reuse/reprocess logic; run cap; RunBusyError; status state machine; validation errors reported with detail, not path leakage.
+
+Real-fixture integration (Honeybee/Hydrilla): discover_sample matches hand-verified counts; browse/inspect reflect known structure and problems.
+
+Playwright E2E (scratch synthetic data: three folders Alpha, Beta/Gamma nested, Broken): expected-layout diagram renders; invalid folder blocks Run; adding nested Beta works (shows "2 distinct objects"); confirm screen shows count and re-run options; real pipeline run; status screen streams progress; reuse path on a second run (Run with same folders, no Re-run checkbox → re-fetches existing manifests).
+
+### Review findings
+
+DNS rebinding guard, symlink escape detection, path leakage in error messages, run cap enforcement, worker thread finally block cleanup, status-poll resilience, stale 'already_analysed' client state synchronization, OSError handling in inspect_folder. All found and fixed test-first by code-reviewer.
+
+### Validation (synthetic scratch data only — NOT yet run on the real Honeybee/Hydrilla data)
+
+Playwright end-to-end on a generated scratch tree (Alpha, nested Beta/Gamma, and a deliberately broken folder): expected-layout diagram, invalid folder explained and blocking Run, nested folder add, confirm screen ("2 distinct objects"), a real pipeline run on the synthetic tiles, reuse path after a server restart, running screen (with a stubbed status, since the tiny run finished instantly), 360 px layout. Real Honeybee/Hydrilla folders have not been browsed through the new screens yet; that is the stakeholder's first check.
+
+### Accepted limitations
+
+- `/api/run` bypasses `write_lock` — only a same-object rerun concurrent with live editing could conflict; acceptable for single-operator app.
+- A partial earlier run counts as 'processed' for the purpose of the `already_processed` flag — user can tick Re-run to regenerate.
+- In-root symlink aliases may be keyed inconsistently (a symlink and its target both discovered as separate objects).
+
+---
+
+## Unit T — Per-object workspace
+
+Status: **Built and reviewed; stakeholder sign-off pending** (517 tests passing).
+
+Trigger: after Unit S's multi-folder batch run, the review queue would present all pairs from all selected objects merged together. This complicates filtering ("which pairs are from object X?") and operational clarity. The workspace needed scoped views — one tab per distinct sample from the run, with only that object's pairs shown per tab.
+
+### Requirements (from the stakeholder's request)
+
+1. **Tab-scoped queue:** queue fetch accepts optional `sample` parameter; filter/sort/pagination apply per-tab; when switching tabs, filter resets to 'all'.
+2. **Tab bar:** shows one tab per distinct sample with pending-pair count; aria-selected semantics; clicking tab refetches queue for that sample.
+3. **Reprocess/Reset scoping:** `/api/reprocess` and `/api/reset` accept `{sample}` parameter; only pairs matching that sample are affected.
+4. **Image fit:** image-width measurement must occur when the workspace tab becomes visible (not while it's under the Running screen where width is 0); requires re-measurement on visibility or window-resize.
+5. **Interpretation:** tabs use HTML `role=tablist`/`role=tab` and aria-selected (standard tab semantics), not literal modal dialogs.
+
+### Design
+
+**discovery.py changes**
+
+- `discover_sample(root, rel_path)` returns one `Sample` per object; name is path relative to input_root (posix format), enabling nested folders.
+- `find_sample(root, sample_name)` resolves a sample by name (exact posix-format path match).
+
+**review_app.py changes**
+
+- `GET /api/queue?sample=NAME` (no param = all pairs; omit from request to get full queue).
+- `POST /api/reset` and `/api/reprocess` both accept `{sample}` (400 if not a string); filter by exact sample name.
+- `reset_all_reviews(..., sample=None)` and `reprocess_flagged_pairs(..., sample=None)` filter records by sample.
+
+**review_ui_setup.py Tab UI**
+
+- Tab bar (role=tablist) with per-tab pending counts, refreshed after every queue reload/decision.
+- `activeObject` variable scopes queue fetch, Reprocess, and 'Reset this object…' button.
+- 'Change folders' button returns to Unit S setup screen.
+- Filter resets to 'all' on tab switch; sort order and pagination persist.
+- Image fit is re-measured via ResizeObserver or similar when the workspace becomes visible.
+
+### Test plan (RED first)
+
+Unit tests: queue filtering by sample; reset/reprocess filtering; tab state management; pending-count updates.
+
+Playwright E2E (synthetic scratch data: three folders Alpha, Beta, Gamma nested into Beta — i.e., 2 distinct objects Alpha and Beta/Gamma):
+- Expected-layout diagram (Unit S).
+- Invalid folder blocks Run (Unit S).
+- Add nested folder (Unit S), confirm 2 distinct objects, run pipeline.
+- Reuse path on restart (Unit S).
+- **Tab scoping:** tab bar shows 2 tabs (Alpha, Beta/Gamma) with pending counts; click each tab, queue shows only that tab's pairs; Reprocess works on active tab only; Reset works on active tab only; filter resets when switching tabs.
+- **Decision and scoped reset:** Accept a pair, tab badge updates immediately; click "Reset this object" (unit T's scoped reset), only that tab's decisions clear, other tab's decisions persist.
+- **Running screen (stubbed status):** progress bar, per-object state, spinning while running, stop at 100%.
+- **360px layout:** cards visible at narrow window without horizontal overflow; no wrapped problem text; images scaled appropriately.
+
+### Review findings
+
+Tab badges not refreshed after Reset (fixed: force refresh in the reset handler). Horizontal overflow at 360px from grid min-width (fixed: min-width removed or set to 0). Wrapped note text in the expected-layout tree (fixed: white-space preserved or flex-wrap adjusted). All found and fixed test-first by code-reviewer.
+
+### Validation (synthetic scratch data only — NOT yet run on the real Honeybee/Hydrilla data)
+
+Playwright on the same scratch tree: per-object tabs showed only the active object's pairs, an Accept and a scoped "Reset this object" changed only that tab's pending count, "Change folders" round trip. Real-data check with the actual Honeybee and Hydrilla tabs is still to be done by the stakeholder.
 
 ---
 

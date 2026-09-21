@@ -526,6 +526,50 @@ Scoped, not yet implemented (stakeholder decisions):
 
 Status: **Done** — see the progress doc's Unit K entry.
 
-### Post-Unit-K units (scoped, awaiting approval)
+### Unit M — Per-sample scale calibration
 
-See the progress doc's "Units P, L, M, N, O" section: P partial crop for human-placed anchors that overhang the frame (no padding); L labelled ground-truth set from manual anchors and Accepts + evaluation harness; M per-sample scale calibration; N pre-processing variants; O neighbour-tile layout consistency. M–O are kept only if they measurably improve L.
+Stakeholder decision: estimate the true low/high magnification ratio (nominal ±~1%, from candidate SIFT sane-fit scale ratios and/or match-score scale scan) and re-register at the corrected ratio. Evaluation against a labelled calibration set (Unit L) would justify the added runtime.
+
+Status: **Closed — not pursued.** Real-data evidence (see the progress doc's "Units M and N: measured before building" section): scale variants (0.97/0.985/1.0/1.015/1.03 × nominal) were tested on 17 manual anchor labels. No scale beats nominal: even an oracle choosing the best scale per label only reduces median position error from 933 to 895 px, a negligible gain. **Closed on measured evidence.**
+
+### Unit N — Matching pre-processing variants
+
+Stakeholder decision: apply preprocessing (gradient, background-flattening, CLAHE) to both low-mag parent and high-mag template before NCC, evaluated against the labelled calibration set. Low priority; earlier ad-hoc preprocessing tests showed no systematic gain.
+
+Status: **Closed — not pursued.** Real-data evidence (see the progress doc's "Units M and N: measured before building" section): gradient and background-flattening were strictly worse; CLAHE showed no improvement on 32 Accept labels. Manual anchor labels hit identical counts and showed no reliability gain. **Closed on measured evidence.**
+
+### Unit O — Neighbour-tile layout consistency
+
+High-mag tiles of one sample overlap each other, so their positions on the low-mag image must be mutually consistent. Proposed approach: use pairwise tile-to-tile offsets (measured via normalized cross-correlation at coarse resolution) as constraints to pick among ambiguous NCC candidates and to place tiles that fall outside the frame relative to those in-frame.
+
+Status: **Done** — see the progress doc's "Unit O implementation (done; suggest-only, stakeholder-approved scope)" and "Unit O follow-up: 10x→20x layout and a safe refresh tool (done)" sections. The implementation is suggest-only (position suggestions in the review queue, never automatic) on the stakeholder's explicit decision. Neighbour-tile layout is composed transitively for skip-level pairs (10x→20x tiles are positioned relative to their containing 10x frame's position on the 5x frame, then scaled appropriately). A standalone CLI tool (`python -m magniprep.refresh_layout OUTPUT_ROOT INPUT_ROOT`) recomputes layout suggestions on existing manifests without a full pipeline re-run, preserving manual-anchor records that would otherwise be overwritten.
+
+### Unit S — Folder selection, structure check, analysis run
+
+Trigger: the review queue presents results *after* a pipeline run completes, and the run is driven by command-line specification of samples. To enable integrated human-in-the-loop use, the pipeline needed a web UI entry point — filesystem browsing, folder layout validation, multi-folder selection, run triggering, and per-run summary display — before directing the user into the per-pair review queue.
+
+Scope decisions (stakeholder-confirmed):
+- **Browsing:** restricted to the CLI `--input-root` (data root) for security; folder structure is validated (must contain one lowest-magnification-level image e.g. `5x.bmp` at the root, plus subfolders like `10x images/` or `20x/` for higher levels); non-conforming folders are visualized in detail; multiple folders are selectable.
+- **Validation:** problems are categorized (errors block the run, warnings inform but allow, info is advisory) and displayed in a role-coloured tree annotated with problem badges.
+- **Run:** displays distinct object count from the selection, then streams a loading UI showing per-object state (queued/running/done/reused/failed) with elapsed time.
+- **Post-run:** either re-enters the folder-selection screen (Change folders), or routes directly to the review workspace (Unit T) if results already exist.
+- **Rerun logic:** folders with an existing manifest under `output/` are REUSED on a new run (no reprocess, so manifests/manual anchors survive); explicit Rerun is offered via a per-folder checkbox, and backing up prior manifests is automatic before any reprocessing.
+- **Security:** DNS-rebinding defence (403 unless Host is `127.0.0.1`/`localhost`/`[::1]` with the server port); POST requests also guard against foreign Origin.
+- **Status API design:** `/api/run/status` returns machine-readable state (idle/running/done/failed, counts, elapsed, per-object list), designed for polling intervals that survive transient network hiccups.
+
+Status: **Built and reviewed; stakeholder sign-off pending** — see the progress doc's Unit S entry for full implementation detail (folder_browser.py, run_manager.py, review_ui_setup.py, routes, security measures, acceptance criteria, and Playwright verification on synthetic fixture data; not yet run on the real Honeybee/Hydrilla folders).
+
+### Unit T — Per-object workspace
+
+Trigger: after a multi-folder run, the review queue would present all pairs from all selected objects together. This complicates both filtering (which pairs from which object) and operational clarity (the operator should see one object at a time). The UI needed scoped views — one tab per distinct chosen object, each tab showing only that object's pairs.
+
+Scope decisions (stakeholder-confirmed):
+- **Workspace tabs:** a tab bar with one tab per distinct sample name from the run, with pending-pair counts per tab; tabs are the primary navigation, not literal modals; clicking a tab refetches the queue for that sample only.
+- **Queue scoping:** backend routes accept an optional `sample` query parameter and filter results to that exact sample name; reset/reprocess actions respect the same parameter.
+- **Filter reset:** when switching tabs, the active filter resets to 'all' to avoid confusion; other UI state (sort order, page) persists.
+- **Image fit:** the display's image-width measurement must happen when the workspace becomes visible (it was measuring 0px while hidden under Setup/Running screens), requiring a MutationObserver or Resize-aware trigger.
+- **Interpretation deviation:** "tabs" rather than "literal modals" reflects the decision to use standard tab semantics (a tab bar with aria-selected) rather than modal dialogs that open/close, aligning with the modern review-UI pattern.
+
+Status: **Built and reviewed; stakeholder sign-off pending** — see the progress doc's Unit T entry for full implementation detail (tab-scoped queue fetch, per-tab pending counts refreshed after decisions, scoped Reprocess and Reset, image fit re-measurement, Playwright E2E verification on synthetic nested-folder fixture data with 360px layout testing, and bug fixes found by Playwright).
+
+---

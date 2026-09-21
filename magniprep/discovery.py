@@ -99,68 +99,95 @@ def _classify_file(sample_name: str, relative_path: str, stem: str, magnificatio
     )
 
 
+def _sample_name(root: Path, sample_dir: Path) -> str:
+    return sample_dir.relative_to(root).as_posix()
+
+
+def _inside(root_real: Path, path: Path) -> bool:
+    """False for a symlink whose target lies outside the data root."""
+    return path.resolve().is_relative_to(root_real)
+
+
+def _discover_folder(root: Path, sample_dir: Path) -> Sample | None:
+    name = _sample_name(root, sample_dir)
+    root_real = root.resolve()
+    images_by_mag: dict[int, list[DiscoveredImage]] = {}
+    source_kinds_by_mag: dict[int, set[str]] = {}
+    excluded: list[ExcludedImage] = []
+
+    def _record(f: Path, magnification: int, source_kind: str) -> None:
+        rel = f.relative_to(root).as_posix()
+        item = _classify_file(name, rel, f.stem, magnification)
+        if isinstance(item, ExcludedImage):
+            excluded.append(item)
+        else:
+            images_by_mag.setdefault(magnification, []).append(item)
+        source_kinds_by_mag.setdefault(magnification, set()).add(source_kind)
+
+    for f in sorted(sample_dir.iterdir()):
+        if _is_supported_image(f) and _inside(root_real, f):
+            mag = find_magnification_token(f.stem)
+            if mag is not None:
+                _record(f, mag, "root_file")
+
+    for d in sorted(p for p in sample_dir.iterdir() if p.is_dir()):
+        mag = find_magnification_token(d.name)
+        if mag is None or not _inside(root_real, d):
+            continue
+        for f in sorted(d.iterdir()):
+            if _is_supported_image(f) and _inside(root_real, f):
+                _record(f, mag, "folder")
+
+    if not images_by_mag and not excluded:
+        return None
+
+    # Iterate every magnification seen at all (source_kinds_by_mag is
+    # populated for excluded-only files too), not just images_by_mag —
+    # otherwise a level composed entirely of excluded ("!") images
+    # vanishes from Sample.levels, indistinguishable from a level that
+    # was never captured at all (plan §6 treats these as distinct).
+    levels = tuple(
+        MagnificationLevel(
+            sample=name,
+            magnification=mag,
+            source_kind=(
+                "mixed" if len(source_kinds_by_mag[mag]) > 1 else next(iter(source_kinds_by_mag[mag]))
+            ),
+            images=tuple(sorted(images_by_mag.get(mag, []), key=lambda i: i.relative_path)),
+        )
+        for mag in sorted(source_kinds_by_mag)
+    )
+    return Sample(
+        name=name,
+        root_path=str(sample_dir),
+        levels=levels,
+        excluded=tuple(sorted(excluded, key=lambda e: e.relative_path)),
+    )
+
+
+def discover_sample(root: Path, folder: Path) -> Sample | None:
+    """Discover ONE sample folder at any depth under `root` (Unit S: the user
+    picks folders in the review app). The sample is named by its path relative
+    to `root`, so nested folders with the same leaf name stay distinct."""
+    root, folder = Path(root), Path(folder)
+    if folder.resolve() == root.resolve():
+        raise ValueError("the data root itself is not a sample folder")
+    return _discover_folder(root, folder)
+
+
+def find_sample(root: Path, name: str) -> Sample | None:
+    """Look a sample up by its name (path relative to `root`)."""
+    folder = Path(root) / name
+    if not name or not folder.is_dir() or not _inside(Path(root).resolve(), folder):
+        return None
+    return discover_sample(root, folder)
+
+
 def discover_samples(root: Path) -> tuple[Sample, ...]:
     """Discover every sample under `root`. A sample is any immediate
     subdirectory containing at least one recognized magnification level
     (as a root-level file or a subfolder name token) or at least one
     excluded image."""
     root = Path(root)
-    samples: list[Sample] = []
-
-    for sample_dir in sorted(p for p in root.iterdir() if p.is_dir()):
-        images_by_mag: dict[int, list[DiscoveredImage]] = {}
-        source_kinds_by_mag: dict[int, set[str]] = {}
-        excluded: list[ExcludedImage] = []
-
-        def _record(f: Path, magnification: int, source_kind: str) -> None:
-            rel = str(f.relative_to(root))
-            item = _classify_file(sample_dir.name, rel, f.stem, magnification)
-            if isinstance(item, ExcludedImage):
-                excluded.append(item)
-            else:
-                images_by_mag.setdefault(magnification, []).append(item)
-            source_kinds_by_mag.setdefault(magnification, set()).add(source_kind)
-
-        for f in sorted(sample_dir.iterdir()):
-            if _is_supported_image(f):
-                mag = find_magnification_token(f.stem)
-                if mag is not None:
-                    _record(f, mag, "root_file")
-
-        for d in sorted(p for p in sample_dir.iterdir() if p.is_dir()):
-            mag = find_magnification_token(d.name)
-            if mag is None:
-                continue
-            for f in sorted(d.iterdir()):
-                if _is_supported_image(f):
-                    _record(f, mag, "folder")
-
-        if not images_by_mag and not excluded:
-            continue
-
-        # Iterate every magnification seen at all (source_kinds_by_mag is
-        # populated for excluded-only files too), not just images_by_mag —
-        # otherwise a level composed entirely of excluded ("!") images
-        # vanishes from Sample.levels, indistinguishable from a level that
-        # was never captured at all (plan §6 treats these as distinct).
-        levels = tuple(
-            MagnificationLevel(
-                sample=sample_dir.name,
-                magnification=mag,
-                source_kind=(
-                    "mixed" if len(source_kinds_by_mag[mag]) > 1 else next(iter(source_kinds_by_mag[mag]))
-                ),
-                images=tuple(sorted(images_by_mag.get(mag, []), key=lambda i: i.relative_path)),
-            )
-            for mag in sorted(source_kinds_by_mag)
-        )
-        samples.append(
-            Sample(
-                name=sample_dir.name,
-                root_path=str(sample_dir),
-                levels=levels,
-                excluded=tuple(sorted(excluded, key=lambda e: e.relative_path)),
-            )
-        )
-
-    return tuple(samples)
+    found = (_discover_folder(root, d) for d in sorted(p for p in root.iterdir() if p.is_dir()))
+    return tuple(s for s in found if s is not None)

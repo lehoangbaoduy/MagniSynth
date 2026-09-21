@@ -754,3 +754,24 @@ class TestManualPlacement:
         with pytest.raises(ValueError):
             self._apply(anchor_env, 985, 300)
         assert read_decision_history(anchor_env["decisions_path"]) == []
+
+
+class TestReprocessScopedToOneObject:
+    def _run(self, env, sample):
+        return reprocess_flagged_pairs(
+            output_root=env["output_root"], input_root=env["input_root"],
+            decisions_path=env["decisions_path"], config=env["config"],
+            registration_config=env["registration_config"], chain_config=env["chain_config"],
+            run_id="reprocess-scoped", sample=sample,
+        )
+
+    def test_only_flagged_pairs_of_the_named_object_are_reprocessed(self, reprocess_env):
+        item = _load_the_one_review_item(reprocess_env["output_root"])
+        save_review(reprocess_env["decisions_path"], item, decision="regenerate", notes="n")
+        assert self._run(reprocess_env, "SomeOtherObject") == []
+        assert len(self._run(reprocess_env, item.sample)) == 1
+
+    def test_no_sample_means_every_object(self, reprocess_env):
+        item = _load_the_one_review_item(reprocess_env["output_root"])
+        save_review(reprocess_env["decisions_path"], item, decision="regenerate", notes="n")
+        assert len(self._run(reprocess_env, None)) == 1

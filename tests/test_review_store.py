@@ -394,3 +394,29 @@ class TestLayoutFieldsOnReviewItem:
         )
         (item,) = load_review_queue(tmp_path)
         assert (item.layout_x, item.layout_y, item.layout_agreeing_tiles) == (-1124, 340, 3)
+
+
+class TestResetScopedToOneObject:
+    """Unit T: with per-object tabs, 'Reset' applies to the active object only."""
+
+    def _setup(self, tmp_path):
+        output_root = tmp_path / "output"
+        for name in ("Bee", "nested/Hydrilla"):
+            write_manifest_json([_record(sample=name, high_image=f"{name}/10x/10x-1.tif")],
+                                output_root / name / "5x_to_10x" / "manifest.json")
+        return output_root, tmp_path / "reviews" / "d.jsonl", load_review_queue(output_root)
+
+    def test_only_the_named_objects_pairs_are_reset(self, tmp_path):
+        output_root, decisions, items = self._setup(tmp_path)
+        for item in items:
+            save_review(decisions, item, "accept")
+        assert reset_all_reviews(output_root, decisions, sample="Bee") == 1
+        latest = read_latest_decisions(decisions)
+        assert [i.sample for i in items if i.pair_key in latest] == ["nested/Hydrilla"]
+
+    def test_a_nested_object_name_is_matched_exactly(self, tmp_path):
+        output_root, decisions, items = self._setup(tmp_path)
+        for item in items:
+            save_review(decisions, item, "accept")
+        assert reset_all_reviews(output_root, decisions, sample="Hydrilla") == 0
+        assert reset_all_reviews(output_root, decisions, sample="nested/Hydrilla") == 1

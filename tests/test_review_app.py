@@ -130,7 +130,7 @@ class TestIndexHtmlLayout:
         assert "&v=${encodeURIComponent(item.run_id" in _INDEX_HTML
 
     def test_reset_all_button_needs_a_second_confirming_click(self):
-        for needle in ("Reset all", "/api/reset", "Click again to confirm"):
+        for needle in ("Reset this object", "/api/reset", "Click again to confirm"):
             assert needle in _INDEX_HTML, needle
 
     def test_a_pair_is_shown_in_equal_sized_frames_and_images_can_be_enlarged(self):

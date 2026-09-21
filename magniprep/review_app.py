@@ -34,7 +34,11 @@ import cv2
 
 from magniprep.chaining import ChainConfig
 from magniprep.config import PipelineConfig
+from magniprep.folder_browser import browse_folder, inspect_folder
+from magniprep.pipeline import run_sample
 from magniprep.registration import RegistrationConfig
+from magniprep.review_ui_setup import SETUP_CSS, SETUP_HTML, SETUP_JS
+from magniprep.run_manager import InvalidSelectionError, RunBusyError, RunManager
 from magniprep.review_actions import (
     AnchorRequest, ManualAnchorRequest, ManualPlacementRequest, apply_manual_anchor, preview_manual_anchor, reprocess_flagged_pairs,
 )
@@ -156,10 +160,14 @@ def make_handler(
     config: PipelineConfig | None = None,
     registration_config: RegistrationConfig | None = None,
     chain_config: ChainConfig | None = None,
+    run_manager: RunManager | None = None,
 ):
     output_root = Path(output_root)
     input_root = Path(input_root)
     decisions_path = Path(decisions_path)
+    run_manager = run_manager or RunManager(
+        input_root, output_root, decisions_path.parent / "backups", config, registration_config, chain_config,
+    )
     # Same defaults magniprep.cli's own batch entrypoint uses when no
     # explicit flags are passed -- reprocessing a pair should use the same
     # tunables the original run would have, absent any project mechanism
@@ -183,8 +191,8 @@ def make_handler(
         def log_message(self, format, *args):
             pass  # single local operator -- the default stderr access log is just noise
 
-        def _queue_with_decisions(self) -> list[dict]:
-            items = load_review_queue(output_root)
+        def _queue_with_decisions(self, sample: str | None = None) -> list[dict]:
+            items = [i for i in load_review_queue(output_root) if sample is None or i.sample == sample]
             latest = read_latest_decisions(decisions_path)
             out = []
             for item in items:
@@ -264,13 +272,42 @@ def make_handler(
                 return
             self._send_jpeg(img if width is None else _resize_for_display(img, width))
 
+        def _request_allowed(self, check_origin: bool = False) -> bool:
+            """DNS-rebinding guard: only answer requests addressed to this
+            local server (Host), and for writes only from its own page (Origin)."""
+            port = self.server.server_port
+            names = {"127.0.0.1", "localhost", "[::1]", str(self.server.server_address[0])}
+            allowed = {f"{n}:{port}" for n in names}
+            if self.headers.get("Host", "") not in allowed:
+                self.send_error(403, "unexpected Host header")
+                return False
+            origin = self.headers.get("Origin")
+            if check_origin and origin is not None and origin not in {f"http://{h}" for h in allowed}:
+                self.send_error(403, "cross-origin request refused")
+                return False
+            return True
+
         def do_GET(self) -> None:
+            if not self._request_allowed():
+                return
             parsed = urlparse(self.path)
             query = parse_qs(parsed.query)
             if parsed.path == "/":
                 self._serve_index()
             elif parsed.path == "/api/queue":
-                self._send_json(self._queue_with_decisions())
+                self._send_json(self._queue_with_decisions(query.get("sample", [None])[0]))
+            elif parsed.path == "/api/browse":
+                self._handle_browse(query)
+            elif parsed.path == "/api/inspect":
+                self._handle_inspect(query)
+            elif parsed.path == "/api/run/status":
+                self._send_json(run_manager.status())
+            elif parsed.path == "/api/session":
+                self._send_json({
+                    "objects": run_manager.session_objects(),
+                    "run": run_manager.status(),
+                    "input_root": input_root.name,
+                })
             elif parsed.path == "/api/history":
                 pair_key = query.get("pair_key", [None])[0]
                 history = read_decision_history(decisions_path, pair_key=pair_key)
@@ -295,6 +332,43 @@ def make_handler(
                 self._serve_resolved_image(resolved, query)
             else:
                 self.send_error(404)
+
+        def _handle_browse(self, query: dict) -> None:
+            try:
+                listing = browse_folder(input_root, query.get("path", [""])[0], run_manager.processed_names())
+            except ValueError as exc:  # includes PathOutsideRootError
+                self._send_json({"error": str(exc)}, 400)
+                return
+            self._send_json(listing)
+
+        def _handle_inspect(self, query: dict) -> None:
+            rel = query.get("path", [None])[0]
+            if not rel:
+                self._send_json({"error": "path is required"}, 400)
+                return
+            try:
+                report = inspect_folder(input_root, rel, run_manager.processed_names())
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, 400)
+                return
+            self._send_json(report)
+
+        def _handle_run(self) -> None:
+            payload = self._read_json_body()
+            if payload is None:
+                return
+            objects, rerun = payload.get("objects"), payload.get("rerun", [])
+            if not all(isinstance(v, list) and all(isinstance(x, str) for x in v) for v in (objects, rerun)):
+                self._send_json({"error": "objects and rerun must be lists of folder paths"}, 400)
+                return
+            try:
+                self._send_json(run_manager.start(objects, rerun))
+            except InvalidSelectionError as exc:
+                self._send_json({"error": str(exc), "reports": exc.reports}, 400)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, 400)
+            except RunBusyError as exc:
+                self._send_json({"error": str(exc)}, 409)
 
         def _read_json_body(self) -> dict | None:
             """Shared by every POST route: enforces application/json (closes
@@ -431,8 +505,14 @@ def make_handler(
             self._send_json(_manifest_record_to_json_dict(updated))
 
         def _handle_reset(self) -> None:
-            self._read_json_body()  # body is ignored; read so the request is drained
-            self._send_json({"reset_count": reset_all_reviews(output_root, decisions_path)})
+            payload = self._read_json_body()
+            if payload is None:
+                return
+            sample = payload.get("sample")
+            if sample is not None and not isinstance(sample, str):
+                self._send_json({"error": "sample must be a string"}, 400)
+                return
+            self._send_json({"reset_count": reset_all_reviews(output_root, decisions_path, sample=sample)})
 
         def _handle_reprocess(self) -> None:
             # A POST with no meaningful body today (the client sends {}) --
@@ -443,10 +523,14 @@ def make_handler(
             payload = self._read_json_body()
             if payload is None:
                 return
+            sample = payload.get("sample")
+            if sample is not None and not isinstance(sample, str):
+                self._send_json({"error": "sample must be a string"}, 400)
+                return
             outcomes = reprocess_flagged_pairs(
                 output_root=output_root, input_root=input_root, decisions_path=decisions_path,
                 config=config, registration_config=registration_config, chain_config=chain_config,
-                run_id=_run_id("reprocess"),
+                run_id=_run_id("reprocess"), sample=sample,
             )
             auto_marked = 0
             for outcome in outcomes:
@@ -490,11 +574,17 @@ def make_handler(
             })
 
         def do_POST(self) -> None:
+            if not self._request_allowed(check_origin=True):
+                return
             parsed = urlparse(self.path)
             if parsed.path == "/api/manual-anchor/preview":
                 # Read-only (no manifest/decision writes), so it does not
                 # need write_lock and must not queue behind a slow Reprocess.
                 self._handle_manual_anchor_preview()
+                return
+            if parsed.path == "/api/run":
+                # Only starts a background worker; must not queue behind write_lock.
+                self._handle_run()
                 return
             if parsed.path not in ("/api/review", "/api/manual-anchor", "/api/reprocess", "/api/reset"):
                 self.send_error(404)
@@ -513,6 +603,7 @@ def make_handler(
                 else:
                     self._handle_reprocess()
 
+    ReviewHandler.run_manager = run_manager
     return ReviewHandler
 
 
@@ -521,9 +612,18 @@ def run_server(
     config: PipelineConfig | None = None,
     registration_config: RegistrationConfig | None = None,
     chain_config: ChainConfig | None = None,
+    runner=run_sample,
 ) -> ThreadingHTTPServer:
-    handler_cls = make_handler(output_root, input_root, decisions_path, config, registration_config, chain_config)
-    return ThreadingHTTPServer((host, port), handler_cls)
+    manager = RunManager(
+        input_root, output_root, Path(decisions_path).parent / "backups",
+        config, registration_config, chain_config, runner=runner,
+    )
+    handler_cls = make_handler(
+        output_root, input_root, decisions_path, config, registration_config, chain_config, run_manager=manager,
+    )
+    server = ThreadingHTTPServer((host, port), handler_cls)
+    server.run_manager = manager
+    return server
 
 
 _INDEX_HTML = """<!doctype html>
@@ -657,7 +757,7 @@ _INDEX_HTML = """<!doctype html>
 <div class="reprocess-bar">
   <button id="reprocessBtn">Reprocess flagged pairs</button>
   <span id="reprocessStatus"></span>
-  <button id="resetBtn">Reset all…</button>
+  <button id="resetBtn">Reset this object…</button>
   <span id="resetStatus"></span>
   <label class="size-control" for="imgWidth">Image size
     <input type="range" id="imgWidth" min="320" max="1600" step="10" value="640">
@@ -670,6 +770,8 @@ _INDEX_HTML = """<!doctype html>
 const FILTERS = ["all", "pending", "accept", "regenerate", "manual_needed"];
 let currentFilter = "all";
 let queue = [];
+let activeObject = null;  // the object tab being reviewed (null = every object)
+let workspaceObjects = [];
 
 function statusLabel(d) {
   if (!d) return "pending";
@@ -677,9 +779,10 @@ function statusLabel(d) {
 }
 
 async function loadQueue() {
-  const res = await fetch("/api/queue");
+  const res = await fetch(activeObject ? "/api/queue?sample=" + encodeURIComponent(activeObject) : "/api/queue");
   queue = await res.json();
   render();
+  refreshTabCounts();  // reset/reprocess/anchor all reload the queue; keep the tab badges in step
 }
 
 function makeFilters() {
@@ -1077,6 +1180,7 @@ async function submitDecision(item, decision, notes, allBtns) {
     }
     render();
     flashCard(item.pair_key, decision);
+    refreshTabCounts();
   } catch (err) {
     alert("Could not save this decision -- is the review app still running?\\n\\n" + err.message);
     for (const b of allBtns) b.disabled = false;
@@ -1610,7 +1714,7 @@ async function runReprocess() {
     const res = await fetch("/api/reprocess", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
+      body: JSON.stringify(activeObject ? { sample: activeObject } : {}),
     });
     if (!res.ok) {
       throw new Error(`server responded ${res.status}`);
@@ -1640,10 +1744,10 @@ async function runReset() {
   if (!btn.classList.contains("confirming")) {
     btn.classList.add("confirming");
     btn.textContent = "Click again to confirm";
-    status.textContent = "This returns every reviewed pair to pending (crops are kept).";
+    status.textContent = "This returns every reviewed pair of this object to pending (crops are kept).";
     resetConfirmTimer = setTimeout(() => {
       btn.classList.remove("confirming");
-      btn.textContent = "Reset all…";
+      btn.textContent = "Reset this object…";
       status.textContent = "";
     }, RESET_CONFIRM_MS);
     return;
@@ -1654,7 +1758,8 @@ async function runReset() {
   btn.textContent = "Resetting…";
   try {
     const res = await fetch("/api/reset", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}),
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(activeObject ? { sample: activeObject } : {}),
     });
     if (!res.ok) throw new Error(`server responded ${res.status}`);
     const { reset_count } = await res.json();
@@ -1665,7 +1770,7 @@ async function runReset() {
     status.textContent = "Reset failed: " + err.message;
   } finally {
     btn.disabled = false;
-    btn.textContent = "Reset all…";
+    btn.textContent = "Reset this object…";
   }
 }
 
@@ -1709,6 +1814,86 @@ loadQueue();
 </html>
 """
 
+# Workspace screen: one tab per chosen object (Unit T).
+WORKSPACE_JS = r"""
+async function refreshTabCounts() {
+  const res = await fetch("/api/queue");
+  if (!res.ok) return;
+  const all = await res.json();
+  const pending = {};
+  for (const item of all) if (!item.decision) pending[item.sample] = (pending[item.sample] || 0) + 1;
+  document.querySelectorAll("#objectTabs .tab").forEach(tab => {
+    const n = pending[tab.dataset.object] || 0;
+    tab.querySelector(".count").textContent = n ? n + " pending" : "done";
+  });
+}
+
+function renderObjectTabs() {
+  const tabs = document.getElementById("objectTabs");
+  tabs.innerHTML = "";
+  for (const name of workspaceObjects) {
+    const selected = name === activeObject;
+    const tab = document.createElement("button");
+    tab.type = "button";
+    tab.className = "tab";
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", selected ? "true" : "false");
+    tab.dataset.object = name;
+    tab.appendChild(document.createTextNode(name));
+    const count = document.createElement("span");
+    count.className = "count";
+    tab.appendChild(count);
+    tab.onclick = () => selectObject(name);
+    tabs.appendChild(tab);
+  }
+}
+
+async function selectObject(name) {
+  activeObject = name;
+  currentFilter = "all";
+  document.getElementById("reprocessStatus").textContent = "";
+  document.getElementById("resetStatus").textContent = "";
+  renderObjectTabs();
+  await loadQueue();
+}
+
+async function enterWorkspace(objects) {
+  showScreen("workspace");
+  document.getElementById("changeFolders").onclick = showSetup;
+  // The workspace is hidden at load, so the fit measured 0 wide; redo it now.
+  if (!(savedWidth >= IMG_W_MIN && savedWidth <= IMG_W_MAX)) applyImageWidth(fitImageWidth());
+  workspaceObjects = objects;
+  await selectObject(objects.includes(activeObject) ? activeObject : objects[0]);
+}
+"""
+
+
+def _splice_setup_flow(page: str) -> str:
+    """Wrap the review cards as the 'workspace' screen and put the Unit S/T
+    landing flow (review_ui_setup) in front of it."""
+    anchors = {
+        "css": "</style>",
+        "head": "<h1>MagniSynth Crop Review</h1>",
+        "cards": '<div id="cards"></div>',
+        "boot": "loadQueue();\n</script>",
+    }
+    for name, needle in anchors.items():
+        if page.count(needle) != 1:
+            raise RuntimeError(f"review page anchor {name!r} not found exactly once")
+    page = page.replace(anchors["css"], SETUP_CSS + anchors["css"])
+    page = page.replace(
+        anchors["head"],
+        SETUP_HTML + '<div id="screen-workspace" hidden>\n'
+        '<div class="workspace-bar"><h1>MagniSynth Crop Review</h1>'
+        '<button class="s-btn" id="changeFolders" type="button">Change folders</button></div>\n'
+        '<div class="tabs" id="objectTabs" role="tablist" aria-label="Objects"></div>',
+    )
+    page = page.replace(anchors["cards"], anchors["cards"] + "\n</div>")
+    return page.replace(anchors["boot"], SETUP_JS + WORKSPACE_JS + "startApp();\n</script>")
+
+
+_INDEX_HTML = _splice_setup_flow(_INDEX_HTML)
+
 
 if __name__ == "__main__":
     import argparse
@@ -1738,3 +1923,4 @@ if __name__ == "__main__":
         pass
     finally:
         server.server_close()
+

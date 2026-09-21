@@ -244,14 +244,18 @@ def read_latest_decisions(decisions_path: Path, include_resets: bool = False) ->
     return {key: d for key, d in latest.items() if d.decision != RESET_DECISION}
 
 
-def reset_all_reviews(output_root: Path, decisions_path: Path, actor: str = DEFAULT_ACTOR) -> int:
+def reset_all_reviews(
+    output_root: Path, decisions_path: Path, actor: str = DEFAULT_ACTOR, sample: str | None = None
+) -> int:
     """Returns every reviewed pair to pending by appending a reset marker
     for it (history is never rewritten; manifests and crops are untouched).
     Returns how many pairs were reset; pairs already pending are skipped, so
-    a repeat call resets 0."""
+    a repeat call resets 0. With `sample`, only that object's pairs are reset."""
     reviewed = read_latest_decisions(decisions_path)
     count = 0
     for item in load_review_queue(output_root):
+        if sample is not None and item.sample != sample:
+            continue
         if item.pair_key in reviewed:
             save_review(decisions_path, item, RESET_DECISION, notes="reset all reviews", actor=actor)
             count += 1

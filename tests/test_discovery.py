@@ -188,3 +188,50 @@ class TestDiscoverSamplesSyntheticStructures:
         # A directory with no recognized magnification level at all, and no
         # excluded images, is not a "sample" — current design intent.
         assert not any(s.name == "SampleZ" for s in samples)
+
+
+class TestDiscoverSingleSample:
+    """Unit S: the review app lets the user pick ONE folder as an object, at any depth under the data root."""
+
+    def _make(self, root, rel, files=("5x.bmp", "10x images/10x_1.bmp")):
+        base = root / rel
+        for f in files:
+            p = base / f
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"")
+        return base
+
+    def test_matches_discover_samples_for_a_direct_child(self, tmp_path):
+        from magniprep.discovery import discover_sample, discover_samples
+
+        self._make(tmp_path, "Honeybee")
+        assert discover_sample(tmp_path, tmp_path / "Honeybee") == discover_samples(tmp_path)[0]
+
+    def test_a_nested_folder_is_named_by_its_path_under_the_root(self, tmp_path):
+        from magniprep.discovery import discover_sample
+
+        self._make(tmp_path, "projects/Honeybee")
+        sample = discover_sample(tmp_path, tmp_path / "projects" / "Honeybee")
+        assert sample.name == "projects/Honeybee"
+        assert sample.levels[0].images[0].relative_path == "projects/Honeybee/5x.bmp"
+
+    def test_returns_none_for_a_folder_with_no_recognised_levels(self, tmp_path):
+        from magniprep.discovery import discover_sample
+
+        (tmp_path / "Empty").mkdir()
+        (tmp_path / "Empty" / "notes.txt").write_text("x")
+        assert discover_sample(tmp_path, tmp_path / "Empty") is None
+
+    def test_the_root_itself_is_not_a_sample(self, tmp_path):
+        from magniprep.discovery import discover_sample
+
+        self._make(tmp_path, ".")
+        with pytest.raises(ValueError):
+            discover_sample(tmp_path, tmp_path)
+
+    def test_find_sample_looks_a_sample_up_by_name(self, tmp_path):
+        from magniprep.discovery import find_sample
+
+        self._make(tmp_path, "a/b")
+        assert find_sample(tmp_path, "a/b").name == "a/b"
+        assert find_sample(tmp_path, "missing") is None

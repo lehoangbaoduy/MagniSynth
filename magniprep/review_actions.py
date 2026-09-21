@@ -29,7 +29,7 @@ import numpy as np
 from magniprep.chaining import ChainConfig
 from magniprep.config import PipelineConfig
 from magniprep.cropper import crop_filename, write_crop
-from magniprep.discovery import Sample, discover_samples
+from magniprep.discovery import Sample, find_sample
 from magniprep.geometry import BoundaryCheckResult, CropBox, check_bounds, clip_box, compute_crop_box, matlab_round
 from magniprep.imaging import load_grayscale
 from magniprep.manifest import ManifestRecord, pair_output_dir, patch_manifest_record, read_manifest_json
@@ -369,6 +369,7 @@ def reprocess_flagged_pairs(
     registration_config: RegistrationConfig,
     chain_config: ChainConfig,
     run_id: str,
+    sample: str | None = None,
 ) -> list[ReprocessOutcome]:
     """Re-runs registration for every review item whose LATEST decision is
     "regenerate" -- explicitly excluding "manual_needed" pairs (those stay
@@ -388,7 +389,11 @@ def reprocess_flagged_pairs(
 
     items = load_review_queue(output_root)
     latest = read_latest_decisions(decisions_path)
-    flagged = [item for item in items if latest.get(item.pair_key) and latest[item.pair_key].decision == "regenerate"]
+    flagged = [
+        item for item in items
+        if (sample is None or item.sample == sample)
+        and latest.get(item.pair_key) and latest[item.pair_key].decision == "regenerate"
+    ]
     if not flagged:
         return []
 
@@ -396,7 +401,6 @@ def reprocess_flagged_pairs(
     for item in flagged:
         flagged_by_sample.setdefault(item.sample, []).append(item)
 
-    samples_by_name = {s.name: s for s in discover_samples(input_root)}
     outcomes: list[ReprocessOutcome] = []
 
     def _failed(item: ReviewItem, message: str) -> ReprocessOutcome:
@@ -408,7 +412,7 @@ def reprocess_flagged_pairs(
         )
 
     for sample_name, sample_items in flagged_by_sample.items():
-        sample = samples_by_name.get(sample_name)
+        sample = find_sample(input_root, sample_name)
         if sample is None:
             for item in sample_items:
                 outcomes.append(_failed(item, f"sample directory not found under input_root {input_root}"))
