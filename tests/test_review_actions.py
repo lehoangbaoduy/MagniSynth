@@ -628,8 +628,10 @@ class TestPreviewManualAnchor:
 
 
 class TestPartialAnchorCrop:
-    """Unit P: an anchor whose box overhangs the low-mag frame crops only the
-    part that exists (no padding) as long as enough of the tile is inside."""
+    """Unit P / Unit U: an anchor whose box overhangs the low-mag frame still
+    produces a crop at the box's full intended size -- synthetic background-
+    fill pixels stand in for the part that doesn't exist -- as long as enough
+    of the tile is inside the frame to trust the placement at all."""
 
     def _request(self, low_x, low_y, high_x=0, high_y=0):
         return ManualAnchorRequest(
@@ -670,20 +672,38 @@ class TestPartialAnchorCrop:
         assert preview.visible_box is None
         assert preview.visible_fraction == 0.0
 
-    def test_apply_writes_only_the_visible_part_with_no_padding(self, anchor_env):
+    def test_apply_writes_the_full_padded_crop(self, anchor_env):
         import cv2
         from pathlib import Path
 
         updated = self._apply(anchor_env, self._request(900, 700))
         assert updated.status == "matched"
-        assert updated.crop_box == CropBox(x_min=900, y_min=700, x_max=999, y_max=799)
+        assert updated.crop_box == CropBox(x_min=900, y_min=700, x_max=1199, y_max=899)
         written = cv2.imread(str(Path(updated.output_crop_path)), cv2.IMREAD_UNCHANGED)
-        assert written.shape == (100, 100)
-        assert (written == anchor_env["low_img"][700:800, 900:1000]).all()
+        assert written.shape == (200, 300)
+        assert (written[:100, :100] == anchor_env["low_img"][700:800, 900:1000]).all()
+        assert (written[100:, :] == 255).all()  # past the bottom edge: synthetic fill
+        assert (written[:, 100:] == 255).all()  # past the right edge: synthetic fill
+
+    def test_apply_pads_with_the_configured_background_fill_value(self, anchor_env):
+        import cv2
+        from pathlib import Path
+
+        updated = apply_manual_anchor(
+            item=anchor_env["item"], request=self._request(900, 700),
+            input_root=anchor_env["input_root"], output_root=anchor_env["output_root"],
+            decisions_path=anchor_env["decisions_path"],
+            run_id="2026-09-18T01:00:00Z-manualrun", pipeline_version="0.1.0",
+            background_fill_value=50,
+        )
+        written = cv2.imread(str(Path(updated.output_crop_path)), cv2.IMREAD_UNCHANGED)
+        assert (written[100:, :] == 50).all()
+        assert (written[:, 100:] == 50).all()
 
     def test_apply_records_the_full_intended_box_and_says_the_crop_is_partial(self, anchor_env):
         updated = self._apply(anchor_env, self._request(900, 700))
         assert updated.intended_box == CropBox(x_min=900, y_min=700, x_max=1199, y_max=899)
+        assert updated.crop_box == updated.intended_box
         assert "partial" in updated.reason
         assert "200px past the right edge" in updated.reason
 
@@ -696,7 +716,7 @@ class TestPartialAnchorCrop:
         # High click (400, 200) => offset (200, 100); low click (100, 300) => x_min=-100.
         updated = self._apply(anchor_env, self._request(100, 300, high_x=400, high_y=200))
         assert updated.intended_box == CropBox(x_min=-100, y_min=200, x_max=199, y_max=399)
-        assert updated.crop_box == CropBox(x_min=0, y_min=200, x_max=199, y_max=399)
+        assert updated.crop_box == updated.intended_box
 
     def test_apply_with_no_overlap_raises_and_writes_nothing(self, anchor_env):
         with pytest.raises(ValueError):
@@ -747,8 +767,8 @@ class TestManualPlacement:
 
     def test_apply_of_an_overhanging_placement_keeps_the_intended_origin(self, anchor_env):
         updated = self._apply(anchor_env, -100, 300)
-        assert updated.crop_box == CropBox(x_min=0, y_min=300, x_max=199, y_max=499)
         assert updated.intended_box == CropBox(x_min=-100, y_min=300, x_max=199, y_max=499)
+        assert updated.crop_box == updated.intended_box
 
     def test_apply_with_too_little_overlap_raises_and_writes_nothing(self, anchor_env):
         with pytest.raises(ValueError):
@@ -775,3 +795,28 @@ class TestReprocessScopedToOneObject:
         item = _load_the_one_review_item(reprocess_env["output_root"])
         save_review(reprocess_env["decisions_path"], item, decision="regenerate", notes="n")
         assert len(self._run(reprocess_env, None)) == 1
+
+
+class TestReprocessResolvesExternalObjects:
+    def test_a_flagged_pair_of_an_external_object_is_found_via_the_registry(self, tmp_path):
+        from magniprep.discovery import discover_sample
+        from magniprep.object_paths import register_external_object
+        from magniprep.pipeline import run_sample
+
+        external = tmp_path / "elsewhere" / "Gadget"
+        output_root = tmp_path / "output"
+        decisions_path = tmp_path / "reviews" / "review_decisions.jsonl"
+        _write_solid_image(external / "10x" / "10x-1.tif", width=800, height=600, value=90)
+        _write_solid_image(external / "20x" / "20x-1.tif", width=400, height=300, value=90)
+        sample = discover_sample(external.parent, external)
+        config, registration_config, chain_config = PipelineConfig(), RegistrationConfig(), ChainConfig()
+        run_sample(sample, external.parent, output_root, config, registration_config, chain_config, run_id="baseline")
+        register_external_object(decisions_path.parent / "external_objects.json", "Gadget", external)
+
+        item = _load_the_one_review_item(output_root)
+        save_review(decisions_path, item, decision="regenerate", notes="n")
+        outcomes = reprocess_flagged_pairs(
+            output_root=output_root, input_root=tmp_path / "unrelated_root", decisions_path=decisions_path,
+            config=config, registration_config=registration_config, chain_config=chain_config, run_id="r2",
+        )
+        assert len(outcomes) == 1 and outcomes[0].error is None

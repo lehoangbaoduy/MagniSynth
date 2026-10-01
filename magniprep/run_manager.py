@@ -19,8 +19,14 @@ from typing import Callable
 
 from magniprep.chaining import ChainConfig
 from magniprep.config import PipelineConfig
-from magniprep.discovery import find_sample
-from magniprep.folder_browser import inspect_folder
+from magniprep.folder_browser import inspect_absolute_folder, inspect_folder
+from magniprep.object_paths import (
+    REGISTRY_FILENAME,
+    load_registry,
+    register_external_object,
+    resolve_sample,
+    sample_root,
+)
 from magniprep.pipeline import run_sample
 from magniprep.registration import RegistrationConfig
 
@@ -55,6 +61,9 @@ class RunManager:
         self._input_root = Path(input_root)
         self._output_root = Path(output_root)
         self._backup_root = Path(backup_root)
+        # A sibling of backup_root, not inside it, so a backup_root cleanup
+        # never takes the name->path registry with it.
+        self._registry_path = Path(backup_root).parent / REGISTRY_FILENAME
         self._config = config or PipelineConfig()
         self._registration_config = registration_config or RegistrationConfig()
         self._chain_config = chain_config or ChainConfig()
@@ -66,6 +75,14 @@ class RunManager:
         self._started = 0.0
         self._finished: float | None = None
 
+    @property
+    def registry_path(self) -> Path:
+        """The external-objects registry this manager reads/writes -- a
+        single source of truth so a caller (e.g. review_app.make_handler)
+        never has to independently recompute it from backup_root/
+        decisions_path and risk the two silently diverging."""
+        return self._registry_path
+
     def processed_names(self) -> frozenset[str]:
         """Names of objects that already have a manifest under the output root."""
         if not self._output_root.is_dir():
@@ -75,33 +92,66 @@ class RunManager:
             for p in self._output_root.glob("**/manifest.json")
         )
 
+    def _inspect_selector(self, selector: str, processed: frozenset[str], known_external: dict[str, str]) -> dict:
+        """A selector is either a path relative to input_root (the in-app
+        browser) or an absolute path (the native "Choose folder" picker,
+        which may point anywhere on disk)."""
+        if Path(selector).is_absolute():
+            return inspect_absolute_folder(self._input_root, selector, processed, known_external)
+        return inspect_folder(self._input_root, selector, processed)
+
     def start(self, objects: list[str], rerun: list[str] | tuple[str, ...] = ()) -> dict:
-        with self._lock:
-            if self._state == "running":
-                raise RunBusyError("an analysis run is already in progress")
+        """Validating, registering any external objects, and launching the
+        worker all happen under one lock -- not just the state flip at the
+        end -- so two concurrent start() calls (e.g. a double-clicked Run,
+        or two browser tabs) can never both pass the "not running" check and
+        then race on the same registry file's read-then-write."""
         if len(objects) > MAX_OBJECTS_PER_RUN:
             raise InvalidSelectionError(f"too many folders chosen (limit {MAX_OBJECTS_PER_RUN})")
-        processed = self.processed_names()
-        reports: dict[str, dict] = {}
-        for rel in objects:
-            report = inspect_folder(self._input_root, rel, processed)
-            reports.setdefault(report["name"], report)
-        if not reports:
-            raise InvalidSelectionError("no folders were chosen")
-        invalid = {name: r for name, r in reports.items() if not r["ok"]}
-        if invalid:
-            raise InvalidSelectionError(
-                f"{len(invalid)} chosen folder(s) do not match the expected layout: " + ", ".join(invalid), invalid
-            )
-        rerun_names = {inspect_folder(self._input_root, rel, processed)["name"] for rel in rerun} & set(reports)
-        entries = [
-            {"name": name, "state": REUSED if name in processed and name not in rerun_names else QUEUED,
-             "error": None, "rerun": name in rerun_names}
-            for name in reports
-        ]
+        if len(rerun) > MAX_OBJECTS_PER_RUN:
+            raise InvalidSelectionError(f"too many re-run selections (limit {MAX_OBJECTS_PER_RUN})")
         with self._lock:
             if self._state == "running":
                 raise RunBusyError("an analysis run is already in progress")
+            processed = self.processed_names()
+            known_external = load_registry(self._registry_path)
+            reports: dict[str, dict] = {}
+            for rel in objects:
+                report = self._inspect_selector(rel, processed, known_external)
+                reports.setdefault(report["name"], report)
+                if report.get("external") and report["ok"]:
+                    known_external[report["name"]] = report["absolute_path"]
+            if not reports:
+                raise InvalidSelectionError("no folders were chosen")
+            invalid = {name: r for name, r in reports.items() if not r["ok"]}
+            if invalid:
+                raise InvalidSelectionError(
+                    f"{len(invalid)} chosen folder(s) do not match the expected layout: " + ", ".join(invalid),
+                    invalid,
+                )
+            for name, report in reports.items():
+                if report.get("external"):
+                    register_external_object(self._registry_path, name, Path(report["absolute_path"]))
+            # A rerun selector must resolve AND pass its own structure check
+            # to count -- otherwise its bare `name` (which may coincide with
+            # an unrelated, validly-chosen object, e.g. two different
+            # folders both named "A") could mark that OTHER object for
+            # rerun even though the selector actually meant to name never
+            # validated at all.
+            rerun_names = set()
+            for rel in rerun:
+                try:
+                    rerun_report = self._inspect_selector(rel, processed, known_external)
+                except ValueError:
+                    continue
+                if rerun_report["ok"]:
+                    rerun_names.add(rerun_report["name"])
+            rerun_names &= set(reports)
+            entries = [
+                {"name": name, "state": REUSED if name in processed and name not in rerun_names else QUEUED,
+                 "error": None, "rerun": name in rerun_names}
+                for name in reports
+            ]
             first = next((e for e in entries if e["state"] == QUEUED), None)
             if first is not None:
                 first["state"] = RUNNING
@@ -165,11 +215,16 @@ class RunManager:
         try:
             if entry["rerun"]:
                 self._backup_manifests(entry["name"], run_id)
-            sample = find_sample(self._input_root, entry["name"])
+            sample = resolve_sample(self._input_root, entry["name"], self._registry_path)
             if sample is None:
                 raise RuntimeError("folder no longer contains recognisable images")
+            # The runner reads `<this root>/relative_path` for every image
+            # (pipeline.run_sample), and relative_path is only relative to
+            # input_root for a sample discovered there -- an external one
+            # (chosen via the native folder picker) needs its own parent.
+            run_root = sample_root(self._input_root, entry["name"], self._registry_path)
             self._runner(
-                sample, self._input_root, self._output_root,
+                sample, run_root, self._output_root,
                 self._config, self._registration_config, self._chain_config, run_id,
             )
         except Exception as exc:  # isolate: one bad object must not stop the rest

@@ -141,6 +141,8 @@ SETUP_HTML = r"""
     <div>
       <div class="s-panel">
         <h2>Browse folders</h2>
+        <p class="s-hint">Click a folder's name to open it, or "Add" to choose it. Not just below the data
+          root -- click a breadcrumb to step up and browse anywhere else on disk.</p>
         <div class="s-crumbs" id="crumbs"></div>
         <ul class="s-list" id="browseList"></ul>
         <div class="s-error" id="browseError"></div>
@@ -267,7 +269,11 @@ function renderBrowser() {
   const listing = setup.listing;
   const crumbs = document.getElementById("crumbs");
   crumbs.innerHTML = "";
-  crumbs.appendChild(el("button", { class: "s-link", type: "button", text: setup.rootName || "Data folder",
+  // "Data root" is a fixed shortcut back to the starting folder -- separate
+  // from the breadcrumb trail below, which is always the folder's real,
+  // absolute path so it reads the same whether you're inside the data root
+  // or have stepped out above it (same browsing experience either way).
+  crumbs.appendChild(el("button", { class: "s-link", type: "button", text: "Data root " + (setup.rootName ? "(" + setup.rootName + ")" : ""),
     onclick: () => browse("") }));
   for (const c of listing.breadcrumbs) {
     crumbs.appendChild(el("span", { class: "sep", text: "/" }));
@@ -282,23 +288,39 @@ function renderBrowser() {
       el("button", { class: "s-link name", type: "button", text: entry.name, onclick: () => browse(entry.path) }));
     if (entry.looks_like_object) li.appendChild(el("span", { class: "s-tag object", text: "looks like an object" }));
     if (entry.processed) li.appendChild(el("span", { class: "s-tag done", text: "already analysed" }));
-    li.appendChild(el("button", { class: "s-btn", type: "button", text: added ? "Added" : "Add",
-      disabled: added ? "disabled" : null, onclick: () => addFolder(entry.path) }));
+    if (entry.is_data_root) {
+      // This IS the configured data root -- there is no name for "the whole
+      // root" as a single object, so offer navigation (its name above),
+      // never an "Add" that would just dead-end on that same folder.
+      li.appendChild(el("span", { class: "s-hint", text: "this is the data root — open it to see its folders" }));
+    } else {
+      li.appendChild(el("button", { class: "s-btn", type: "button", text: added ? "Added" : "Add",
+        disabled: added ? "disabled" : null, onclick: () => addFolder(entry.path) }));
+    }
     list.appendChild(li);
   }
   if (listing.truncated) list.appendChild(el("li", { class: "s-empty", text: "List shortened — open a sub-folder to see more." }));
 }
 
 // ---- chosen folders + structure check ------------------------------------------
-async function addFolder(path) {
+// Browse always hands back an absolute path (browse_any / /api/browse), so
+// every chosen selector is inspected the same way, in-root or not -- one
+// request shape, not a client-side branch on what kind of path it is.
+async function _addSelector(path) {
   if (setup.chosen.includes(path)) return;
   setup.chosen = setup.chosen.concat([path]);
   renderChosen();
   renderBrowser();
-  const r = await fetchJson("/api/inspect?path=" + encodeURIComponent(path));
+  const r = await fetchJson("/api/inspect-path", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: path }),
+  });
   setup.reports[path] = r.ok ? r.body : { error: (r.body && r.body.error) || "Could not check this folder." };
   if (r.ok && !r.body.ok) setup.expanded.add(path);
   renderChosen();
+}
+
+async function addFolder(path) {
+  await _addSelector(path);
 }
 
 function removeFolder(path) {
@@ -341,9 +363,10 @@ function renderChosen() {
     const report = setup.reports[path];
     const st = chipStatus(report);
     const open = setup.expanded.has(path);
-    const head = el("div", { class: "s-chip-head" },
-      el("span", { class: "name", text: path }),
-      el("span", { class: "s-status " + st.cls, text: st.text }));
+    const label = report && !report.error ? report.name : path;
+    const head = el("div", { class: "s-chip-head" }, el("span", { class: "name", text: label }));
+    if (report && report.external) head.appendChild(el("span", { class: "s-hint", text: path }));
+    head.appendChild(el("span", { class: "s-status " + st.cls, text: st.text }));
     if (report && !report.error) {
       head.appendChild(el("button", { class: "s-link", type: "button", text: open ? "Hide details" : "Show what we found",
         onclick: () => { open ? setup.expanded.delete(path) : setup.expanded.add(path); renderChosen(); } }));
@@ -372,15 +395,24 @@ function updateRunButton() {
 
 // ---- confirm ---------------------------------------------------------------
 function distinctObjects() {
+  // The server needs the SELECTOR that produced each report (always an
+  // absolute path now, from Browse) to find the folder again in /api/run --
+  // the display name alone is not enough to re-locate an external object
+  // (its name is just its own basename, with no path info).
   const seen = new Map();
-  for (const path of setup.chosen) { const r = setup.reports[path]; if (r && r.ok && !seen.has(r.name)) seen.set(r.name, r); }
+  for (const selector of setup.chosen) {
+    const r = setup.reports[selector];
+    if (r && r.ok && !seen.has(r.name)) seen.set(r.name, Object.assign({ selector }, r));
+  }
   return Array.from(seen.values());
 }
 
 async function refreshReports() {
   // "already analysed" can change while the user is on this screen (e.g. after a run).
   await Promise.all(setup.chosen.map(async path => {
-    const r = await fetchJson("/api/inspect?path=" + encodeURIComponent(path));
+    const r = await fetchJson("/api/inspect-path", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: path }),
+    });
     if (r.ok) setup.reports[path] = r.body;
   }));
 }
@@ -415,8 +447,9 @@ async function showConfirm() {
 async function startRun() {
   const btn = document.getElementById("startBtn");
   btn.disabled = true;
-  const objects = distinctObjects().map(o => o.name);
-  const rerun = objects.filter(n => setup.rerun.has(n));
+  const chosen = distinctObjects();
+  const objects = chosen.map(o => o.selector);
+  const rerun = chosen.filter(o => setup.rerun.has(o.name)).map(o => o.selector);
   const r = await fetchJson("/api/run", { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ objects: objects, rerun: rerun }) });
   btn.disabled = false;

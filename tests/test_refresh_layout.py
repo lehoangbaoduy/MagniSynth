@@ -88,3 +88,30 @@ class TestRefreshLayout:
         inp, out, *_ = env
         assert main([str(out), str(inp)]) == 0
         assert "updated" in capsys.readouterr().out.lower()
+
+
+class TestRefreshLayoutResolvesExternalObjects:
+    def test_an_external_object_is_laid_out_via_the_registry(self, tmp_path):
+        from magniprep.discovery import discover_sample
+        from magniprep.object_paths import register_external_object
+
+        external = tmp_path / "elsewhere" / "Sample"
+        output_root = tmp_path / "out"
+        _write(external / "5x.tif")
+        for i in (1, 2, 3, 4):
+            _write(external / "10x" / f"10x-{i}.tif")
+        rec = _rec(sample="Sample", high_image="Sample/10x/10x-2.tif")
+        write_manifest_json([rec], pair_output_dir(output_root, "Sample", 5, 10) / "manifest.json")
+        registry_path = tmp_path / "reviews" / "external_objects.json"
+        register_external_object(registry_path, "Sample", external)
+
+        summary = refresh_layout(output_root, tmp_path / "unrelated_root", registry_path=registry_path)
+        assert summary.samples_laid_out == 1
+
+    def test_without_a_registry_path_an_external_object_is_skipped_as_before(self, tmp_path, capsys):
+        output_root = tmp_path / "out"
+        rec = _rec(sample="Sample", high_image="Sample/10x/10x-2.tif")
+        write_manifest_json([rec], pair_output_dir(output_root, "Sample", 5, 10) / "manifest.json")
+        summary = refresh_layout(output_root, tmp_path / "unrelated_root")
+        assert summary.samples_laid_out == 0
+        assert "not found" in capsys.readouterr().err

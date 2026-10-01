@@ -140,6 +140,31 @@ class TestCollectLabels:
         _decide(decisions, record, "accept")
         assert collect_labels(output_root, decisions) == []
 
+    def test_an_accepted_out_of_frame_padded_crop_gives_no_label(self, env):
+        # Security/code review finding on Unit U: out_of_frame and
+        # skipped_out_of_bounds crops are a heuristic reconstruction (the
+        # original box shifted by an estimated overhang, or just the
+        # out-of-bounds box itself) with synthetic background fill, not a
+        # verified pixel match -- an Accept on one is not equivalent
+        # evidence to an Accept on a normal in-bounds automatic crop, and
+        # must not become a label at all (same rationale as excluding
+        # no_plausible_match from padding in the first place: a heuristic
+        # guess must not masquerade as ground truth).
+        output_root, decisions = env
+        box = CropBox(300, 200, 599, 399)
+        record = _record(status="out_of_frame", crop_box=box, intended_box=box)
+        _write(output_root, record)
+        _decide(decisions, record, "accept")
+        assert collect_labels(output_root, decisions) == []
+
+    def test_an_accepted_skipped_out_of_bounds_padded_crop_gives_no_label(self, env):
+        output_root, decisions = env
+        box = CropBox(300, 200, 599, 399)
+        record = _record(status="skipped_out_of_bounds", crop_box=box, intended_box=box)
+        _write(output_root, record)
+        _decide(decisions, record, "accept")
+        assert collect_labels(output_root, decisions) == []
+
     def test_a_missing_decisions_file_gives_no_labels(self, env):
         output_root, decisions = env
         _write(output_root, _record())

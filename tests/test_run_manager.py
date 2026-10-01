@@ -206,3 +206,115 @@ class TestRobustness:
         mgr.start(["A"], rerun=["A"])
         mgr.wait(5)
         assert len(list(backups.glob("*/A/5x_to_10x/manifest_summary.csv"))) == 1
+
+
+class TestAbsolutePathSelectors:
+    """Unit S follow-up: an object can also be chosen by absolute path (the
+    native 'Choose folder' picker), not only by a name relative to input_root."""
+
+    def test_an_absolute_selector_outside_the_root_is_named_by_its_basename(self, tmp_path, env):
+        _, out, _ = env
+        external = tmp_path / "elsewhere" / "Gadget"
+        _touch(external, "5x.bmp", "10x/10x_1.bmp")
+        runner = FakeRunner()
+        mgr = _manager(env, runner)
+        mgr.start([str(external)])
+        mgr.wait(5)
+        assert runner.calls == ["Gadget"]
+        assert mgr.session_objects() == ["Gadget"]
+
+    def test_an_external_object_is_registered_so_it_can_be_resolved_later(self, tmp_path, env):
+        from magniprep.object_paths import load_registry
+
+        _, out, _ = env
+        external = tmp_path / "elsewhere" / "Gadget"
+        _touch(external, "5x.bmp", "10x/10x_1.bmp")
+        mgr = _manager(env, FakeRunner())
+        mgr.start([str(external)])
+        mgr.wait(5)
+        registry = load_registry(mgr._registry_path)
+        assert registry["Gadget"] == str(external.resolve())
+
+    def test_a_conflicting_external_name_is_refused(self, tmp_path, env):
+        _, out, _ = env
+        first = tmp_path / "a" / "Gadget"
+        second = tmp_path / "b" / "Gadget"
+        _touch(first, "5x.bmp", "10x/10x_1.bmp")
+        _touch(second, "5x.bmp", "10x/10x_1.bmp")
+        mgr = _manager(env, FakeRunner())
+        mgr.start([str(first)])
+        mgr.wait(5)
+        with pytest.raises(InvalidSelectionError):
+            mgr.start([str(second)])
+
+    def test_an_external_object_already_analysed_is_reused(self, tmp_path, env):
+        _, out, _ = env
+        external = tmp_path / "elsewhere" / "Gadget"
+        _touch(external, "5x.bmp", "10x/10x_1.bmp")
+        write_manifest_json([], pair_output_dir(out, "Gadget", 5, 10) / "manifest.json")
+        runner = FakeRunner()
+        mgr = _manager(env, runner)
+        mgr.start([str(external)])
+        mgr.wait(5)
+        assert runner.calls == []
+        assert {o["name"]: o["state"] for o in mgr.status()["objects"]} == {"Gadget": "reused"}
+
+    def test_a_mix_of_relative_and_absolute_selectors_works_in_one_run(self, tmp_path, env):
+        root, out, _ = env
+        external = tmp_path / "elsewhere" / "Gadget"
+        _touch(external, "5x.bmp", "10x/10x_1.bmp")
+        runner = FakeRunner()
+        mgr = _manager(env, runner)
+        mgr.start(["A", str(external)])
+        mgr.wait(5)
+        assert sorted(runner.calls) == ["A", "Gadget"]
+
+    def test_an_external_rerun_backs_up_its_manifest_by_its_registered_name(self, tmp_path, env):
+        _, out, backups = env
+        external = tmp_path / "elsewhere" / "Gadget"
+        _touch(external, "5x.bmp", "10x/10x_1.bmp")
+        write_manifest_json([], pair_output_dir(out, "Gadget", 5, 10) / "manifest.json")
+        mgr = _manager(env, FakeRunner())
+        mgr.start([str(external)], rerun=[str(external)])
+        mgr.wait(5)
+        assert len(list(backups.glob("*/Gadget/5x_to_10x/manifest.json"))) == 1
+
+    def test_an_absolute_selector_inside_the_root_is_treated_as_in_root_not_external(self, tmp_path, env):
+        """The unconfined Browse panel always sends absolute paths now, even
+        for a folder inside input_root -- it must still resolve exactly as
+        the relative-selector flow does, and must NOT write a registry entry
+        (that registry only exists to resolve names outside input_root)."""
+        from magniprep.object_paths import load_registry
+
+        root, out, _ = env
+        runner = FakeRunner()
+        mgr = _manager(env, runner)
+        mgr.start([str((root / "A").resolve())])
+        mgr.wait(5)
+        assert runner.calls == ["A"]
+        assert mgr.session_objects() == ["A"]
+        assert load_registry(mgr._registry_path) == {}
+
+
+class TestRerunSelectorSafety:
+    def test_an_invalid_rerun_selector_does_not_accidentally_rerun_a_same_named_valid_object(self, tmp_path, env):
+        """A `rerun` selector that itself fails the structure check must
+        never be treated as a valid rerun request for a DIFFERENT, validly
+        chosen object that happens to share its name."""
+        root, out, backups = env
+        conflicting_external = tmp_path / "elsewhere" / "A"
+        # No recognisable images -- this external "A" fails inspection.
+        (conflicting_external).mkdir(parents=True)
+        write_manifest_json([], pair_output_dir(out, "A", 5, 10) / "manifest.json")
+        mgr = _manager(env, FakeRunner())
+        mgr.start(["A"], rerun=[str(conflicting_external)])
+        mgr.wait(5)
+        assert not list(backups.glob("*/A/**/manifest.json"))
+        assert {o["name"]: o["state"] for o in mgr.status()["objects"]} == {"A": "reused"}
+
+    def test_too_many_rerun_selectors_are_refused(self, env):
+        from magniprep.run_manager import MAX_OBJECTS_PER_RUN
+
+        mgr = _manager(env, FakeRunner())
+        with pytest.raises(InvalidSelectionError):
+            mgr.start(["A"], rerun=[f"x{i}" for i in range(MAX_OBJECTS_PER_RUN + 1)])

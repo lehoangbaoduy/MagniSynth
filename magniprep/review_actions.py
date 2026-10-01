@@ -28,8 +28,9 @@ import numpy as np
 
 from magniprep.chaining import ChainConfig
 from magniprep.config import PipelineConfig
-from magniprep.cropper import crop_filename, write_crop
-from magniprep.discovery import Sample, find_sample
+from magniprep.cropper import crop_filename, write_padded_crop
+from magniprep.discovery import Sample
+from magniprep.object_paths import REGISTRY_FILENAME, resolve_sample, sample_root
 from magniprep.geometry import BoundaryCheckResult, CropBox, check_bounds, clip_box, compute_crop_box, matlab_round
 from magniprep.imaging import load_grayscale
 from magniprep.manifest import ManifestRecord, pair_output_dir, patch_manifest_record, read_manifest_json
@@ -227,6 +228,7 @@ def apply_manual_anchor(
     run_id: str,
     pipeline_version: str,
     actor: str = "human",
+    background_fill_value: int = 255,
 ) -> ManifestRecord:
     """Crops `item`'s low-mag image at the box implied by the two clicks in
     `request`, patches the pair's manifest record in place, and records an
@@ -235,12 +237,21 @@ def apply_manual_anchor(
     left to separately review). Raises ValueError, writing nothing, if
     `item` has no low-mag image or if the resulting box falls outside the
     low-mag image's bounds.
+
+    Unit U: the crop written is always the box's FULL intended size, not
+    just the part inside the low-mag frame -- an overhang (anchor placed
+    close enough to the edge that the tile legitimately extends past it) is
+    filled with `background_fill_value` rather than shrinking the output,
+    so the low-mag crop and the real high-mag capture reviewed beside it
+    cover the same field of view. `_visible_part`'s minimum-visible-
+    fraction guard is unchanged -- it decides whether the anchor is
+    trustworthy at all, not how much of the box gets written.
     """
     input_root = Path(input_root)
     output_root = Path(output_root)
 
     low_img, intended, bounds = _compute_anchor_box(item, request, input_root)
-    box, fraction, applicable = _visible_part(intended, bounds)
+    _visible, fraction, applicable = _visible_part(intended, bounds)
     if not applicable:
         raise ValueError(
             f"manual anchor for {item.pair_key} leaves only {fraction:.0%} of the tile inside the "
@@ -263,13 +274,13 @@ def apply_manual_anchor(
         low_ext=Path(item.low_image).suffix,
     )
     crop_path = pair_dir / "crops" / filename
-    write_crop(low_img, box, crop_path)
+    write_padded_crop(low_img, intended, crop_path, fill_value=background_fill_value)
 
     updated = replace(
         existing,
         low_image=item.low_image,
         status="matched",
-        crop_box=box,
+        crop_box=intended,
         scale=scale,
         confidence=None,
         confidence_threshold_used=None,
@@ -290,7 +301,7 @@ def apply_manual_anchor(
     reviewed_item = ReviewItem(
         pair_key=item.pair_key, sample=item.sample, low_mag=item.low_mag, high_mag=item.high_mag,
         high_image=item.high_image, low_image=item.low_image,
-        output_crop_path=str(crop_path), crop_box=box, confidence=None,
+        output_crop_path=str(crop_path), crop_box=intended, confidence=None,
         status="matched", reason=reason, run_id=run_id,
     )
     save_review(decisions_path, reviewed_item, decision="accept", notes="manually anchored crop", actor=actor)
@@ -411,13 +422,16 @@ def reprocess_flagged_pairs(
             changed=False, new_record=None, error=message,
         )
 
+    registry_path = decisions_path.parent / REGISTRY_FILENAME
     for sample_name, sample_items in flagged_by_sample.items():
-        sample = find_sample(input_root, sample_name)
+        sample = resolve_sample(input_root, sample_name, registry_path)
         if sample is None:
             for item in sample_items:
-                outcomes.append(_failed(item, f"sample directory not found under input_root {input_root}"))
+                outcomes.append(_failed(
+                    item, f"sample directory not found under input_root {input_root} or in {registry_path}"
+                ))
             continue
-        images_by_level = _load_images_by_level(sample, input_root)
+        images_by_level = _load_images_by_level(sample, sample_root(input_root, sample_name, registry_path))
 
         for item in sample_items:
             # Per-pair isolation, matching pipeline.run_sample's own

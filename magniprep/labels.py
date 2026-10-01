@@ -85,6 +85,20 @@ def collect_labels(output_root: Path, decisions_path: Path) -> list[LabelledPair
                 continue
             key = compute_pair_key(record.sample, record.low_mag, record.high_mag, record.high_image)
             is_anchor = record.registration_method == "manual_anchor"
+            if not is_anchor and record.intended_box is not None:
+                # Unit U: an automatic out_of_frame/skipped_out_of_bounds
+                # crop is a heuristic reconstruction (the box shifted by an
+                # estimated overhang, or just the out-of-bounds box as-is)
+                # with synthetic background fill standing in for part of
+                # it, not a verified pixel match -- a human Accept on one
+                # is not the same evidence as an Accept on a normal
+                # in-bounds automatic crop, so it must not become a label
+                # at all (same rationale as excluding no_plausible_match
+                # from padding in the first place: a heuristic guess must
+                # not masquerade as ground truth). A manual anchor's own
+                # intended_box (Unit P's overhang case) is unaffected --
+                # that's a deliberate human placement, handled below.
+                continue
             decision = (without_resets if is_anchor else with_resets).get(key)
             if (
                 decision is None or decision.decision != "accept"

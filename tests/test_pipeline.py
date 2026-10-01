@@ -250,9 +250,16 @@ class TestResolveHighImage:
         # purposes" -- the one status the plan names by name as needing
         # the box, yet it was the only non-error status the code dropped
         # crop_box for.
+        #
+        # Unit U: an out-of-bounds box is exactly the "legitimately runs
+        # past the frame edge" case the professor's background-padding
+        # requirement targets -- it now gets a real, full-size, padded crop
+        # (not just a diagnostic box with no file), the same change made
+        # for out_of_frame below.
         import magniprep.pipeline as pipeline_module
 
         images_by_level = self._sample_levels()
+        images_by_level[5]["5x.tif"][:, :] = 10  # distinguishable from the white (255) padding
         # x_min=90 -> crop [90:140) on a 100-wide low image -> out of bounds.
         result = _reg_result(90, 10, confidence=3.0, peak_best=0.9)
         monkeypatch.setattr(pipeline_module, "register", lambda *a, **k: result)
@@ -267,7 +274,13 @@ class TestResolveHighImage:
         )
         assert record.status == "skipped_out_of_bounds"
         assert record.crop_box == CropBox(x_min=90, y_min=10, x_max=139, y_max=59)
-        assert record.output_crop_path is None
+        assert record.intended_box == record.crop_box
+        assert record.output_crop_path is not None
+        import cv2
+        crop = cv2.imread(record.output_crop_path, cv2.IMREAD_UNCHANGED)
+        assert crop.shape == (50, 50)  # full intended size, not clipped to the 10 real columns
+        assert np.all(crop[:, :10] == 10)  # real pixels (x in [90,100)) at their correct relative position
+        assert np.all(crop[:, 10:] == 255)  # the rest is background padding (default fill value)
 
     def test_skip_level_pair_chains_through_the_selected_intermediate(self, monkeypatch, tmp_path):
         import magniprep.pipeline as pipeline_module
@@ -411,26 +424,61 @@ class TestResolveHighImageVerification:
         monkeypatch.setattr(pipeline_module, "detect_out_of_frame", fake_oof)
         monkeypatch.setattr(pipeline_module, "sift_cross_check", fake_sift)
 
-    def test_out_of_frame_tile_is_flagged_with_no_crop_and_records_the_overhang(self, monkeypatch, tmp_path):
+    def test_out_of_frame_tile_now_gets_a_padded_crop_shifted_by_the_overhang(self, monkeypatch, tmp_path):
+        # Unit U (professor's requirement, via the stakeholder): a tile that
+        # genuinely runs past the low-mag frame should still produce a crop
+        # the reviewer can compare against the real high-mag capture -- full
+        # intended size, with background padding standing in for the part
+        # that doesn't exist -- rather than no crop at all.
         import magniprep.pipeline as pipeline_module
 
-        # 100x100 low, template 50x50 -> valid x range [0, 50]; x_min=50 is clamped.
+        # 100x100 low (filled 50 by _sample_levels -- distinguishable from
+        # the white/255 padding), template 50x50 -> valid x range [0, 50];
+        # x_min=50 is clamped (in bounds).
         self._patch(monkeypatch, pipeline_module, _reg_result(50, 10, peak_at_final=0.7),
                     oof=OutOfFrameResult(True, 30, 0))
         record = self._resolve(pipeline_module, tmp_path)
         assert record.status == "out_of_frame"
-        assert record.crop_box is None
-        assert record.output_crop_path is None
+        # The clamped box (x_min=50) shifted right by the estimated overhang (30px).
+        assert record.crop_box == CropBox(x_min=80, y_min=10, x_max=129, y_max=59)
+        assert record.intended_box == record.crop_box
         assert (record.out_of_frame_overhang_x, record.out_of_frame_overhang_y) == (30, 0)
         assert "extends past" in record.reason
-        assert not list(tmp_path.rglob("crops/*"))
+        assert record.output_crop_path is not None
+        import cv2
+        crop = cv2.imread(record.output_crop_path, cv2.IMREAD_UNCHANGED)
+        assert crop.shape == (50, 50)
+        assert np.all(crop[:, :20] == 50)  # real pixels (x in [80,100)) at their correct relative position
+        assert np.all(crop[:, 20:] == 255)  # the rest is background padding
 
-    def test_a_stale_crop_from_an_earlier_run_is_removed_when_the_pair_becomes_out_of_frame(
+    def test_out_of_frame_reconstruction_uses_the_exact_clamp_boundary_not_the_noisy_matched_position(
+        self, monkeypatch, tmp_path
+    ):
+        # Code review finding: the matched box's x_min is only guaranteed to
+        # be WITHIN clamp_tolerance_px (default 3) of the true boundary
+        # (verification._clamp_side), not exactly equal to it. Using the
+        # matched position as the shift origin (box.x_min + overhang) can
+        # land up to clamp_tolerance_px short of the true intended origin.
+        # Here the match is clamped to 48 (within 3px of the true boundary,
+        # 50 = low_w(100) - template_w(50)) instead of landing exactly on
+        # it -- the reconstruction must still use the exact boundary (50),
+        # giving intended_x_min = 50 + 30 = 80, not 48 + 30 = 78.
+        import magniprep.pipeline as pipeline_module
+
+        self._patch(monkeypatch, pipeline_module, _reg_result(48, 10, peak_at_final=0.7),
+                    oof=OutOfFrameResult(True, 30, 0))
+        record = self._resolve(pipeline_module, tmp_path)
+        assert record.status == "out_of_frame"
+        assert record.intended_box.x_min == 80
+        assert record.crop_box == record.intended_box
+
+    def test_a_stale_crop_from_an_earlier_run_is_overwritten_when_the_pair_becomes_out_of_frame(
         self, monkeypatch, tmp_path
     ):
         # A reprocess can turn a previously-cropped pair into out_of_frame;
-        # the old (wrong-region) crop must not stay in crops/ for anything
-        # that globs that directory.
+        # the old (wrong-region) crop must not linger as stale content --
+        # it's now overwritten with the correct (padded) crop at the same
+        # path, rather than deleted outright.
         import magniprep.pipeline as pipeline_module
         from magniprep.cropper import crop_filename
         from magniprep.manifest import pair_output_dir
@@ -442,6 +490,32 @@ class TestResolveHighImageVerification:
                     oof=OutOfFrameResult(True, 30, 0))
         record = self._resolve(pipeline_module, tmp_path)
         assert record.status == "out_of_frame"
+        assert stale.exists()
+        assert stale.read_bytes() != b"old wrong crop"
+
+    def test_out_of_frame_removes_a_stale_crop_before_attempting_the_write_even_if_the_write_then_fails(
+        self, monkeypatch, tmp_path
+    ):
+        # Security review finding: before Unit U, out_of_frame unconditionally
+        # unlinked any stale crop (no write was ever attempted for that
+        # status). Now that out_of_frame writes a real padded crop, the same
+        # removal must still happen BEFORE the write is attempted -- a write
+        # failure (disk full, permission denied) must not leave an earlier
+        # run's wrong-region crop sitting at this path looking current, even
+        # though the manifest record correctly becomes status="error".
+        import magniprep.cropper as cropper_module
+        import magniprep.pipeline as pipeline_module
+        from magniprep.cropper import crop_filename
+        from magniprep.manifest import pair_output_dir
+
+        stale = pair_output_dir(tmp_path, "TestSample", 5, 10) / "crops" / crop_filename("10x-1", "5x", ".tif")
+        stale.parent.mkdir(parents=True)
+        stale.write_bytes(b"old wrong crop")
+        monkeypatch.setattr(cropper_module.cv2, "imwrite", lambda *a, **k: False)
+        self._patch(monkeypatch, pipeline_module, _reg_result(50, 10, peak_at_final=0.7),
+                    oof=OutOfFrameResult(True, 30, 0))
+        with pytest.raises(OSError):
+            self._resolve(pipeline_module, tmp_path)
         assert not stale.exists()
 
     def test_an_in_frame_tile_keeps_its_crop_and_records_no_overhang(self, monkeypatch, tmp_path):
@@ -489,6 +563,34 @@ class TestResolveHighImageVerification:
         record = self._resolve(pipeline_module, tmp_path, config=PipelineConfig(no_plausible_match_floor=0.5))
         assert record.status == "no_plausible_match"
         assert record.out_of_frame_overhang_x is None
+
+    def test_no_plausible_match_with_an_out_of_bounds_box_keeps_the_old_no_crop_behaviour(
+        self, monkeypatch, tmp_path,
+    ):
+        # Unit U's padding is scoped to out_of_frame/skipped_out_of_bounds
+        # only: no_plausible_match means the match itself isn't trustworthy,
+        # independent of geometry, so an out-of-bounds no_plausible_match
+        # box keeps getting no crop at all (unchanged), not a padded one --
+        # padding a known-garbage match would mask it behind a plausible-
+        # looking image instead of surfacing it for review.
+        import magniprep.pipeline as pipeline_module
+
+        self._patch(monkeypatch, pipeline_module, _reg_result(200, 10, peak_at_final=0.1))
+        record = self._resolve(pipeline_module, tmp_path, config=PipelineConfig(no_plausible_match_floor=0.5))
+        assert record.status == "no_plausible_match"
+        assert record.crop_box == CropBox(x_min=200, y_min=10, x_max=249, y_max=59)  # kept for diagnosis, as before
+        assert record.intended_box is None
+        assert record.output_crop_path is None
+
+    def test_the_background_fill_value_is_configurable(self, monkeypatch, tmp_path):
+        import magniprep.pipeline as pipeline_module
+
+        self._patch(monkeypatch, pipeline_module, _reg_result(50, 10, peak_at_final=0.7),
+                    oof=OutOfFrameResult(True, 30, 0))
+        record = self._resolve(pipeline_module, tmp_path, config=PipelineConfig(background_fill_value=0))
+        import cv2
+        crop = cv2.imread(record.output_crop_path, cv2.IMREAD_UNCHANGED)
+        assert np.all(crop[:, 20:] == 0)
 
     def test_the_verification_config_is_passed_through_to_both_checks(self, monkeypatch, tmp_path):
         import magniprep.pipeline as pipeline_module

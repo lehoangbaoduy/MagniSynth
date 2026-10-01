@@ -37,9 +37,9 @@ from magniprep.chaining import (
     resolve_skip_level_pair,
 )
 from magniprep.config import PipelineConfig
-from magniprep.cropper import crop_filename, write_crop
+from magniprep.cropper import crop_filename, write_crop, write_padded_crop
 from magniprep.discovery import Sample
-from magniprep.geometry import check_bounds, compute_crop_box
+from magniprep.geometry import CropBox, check_bounds, compute_crop_box
 from magniprep.imaging import load_grayscale
 from magniprep.manifest import (
     ManifestRecord,
@@ -262,39 +262,85 @@ def resolve_high_image(
         reason = f"{reason}; estimated overhang (x, y) = ({out_of_frame.overhang_x}, {out_of_frame.overhang_y}) px"
 
     output_crop_path = None
-    # Written for every attempted pair whose box is actually extractable,
-    # not just status="matched" -- a human comparing the algorithm's crop
-    # against the real high-mag capture needs the crop to exist regardless
-    # of whether the pipeline itself would auto-accept it. `status` alone
-    # carries the accept/review distinction now; a crop file's existence
-    # no longer implies acceptance. skipped_out_of_bounds is excluded
-    # because the box doesn't fit the image -- there is nothing to extract.
-    if status != "error" and bounds.in_bounds:
+    # Diagnostic default, per plan §5 step 6 / §6's table: an out-of-bounds
+    # box is explicitly "logged with the invalid box for diagnostic
+    # purposes" even when (for no_plausible_match) no crop is ever written
+    # for it. Only a genuine `error` (no box was ever computed) has none.
+    crop_box = box if status != "error" else None
+    intended_box = None
+    # Unit U (background padding): a box that legitimately extends past the
+    # low-mag frame -- out_of_frame (the in-bounds match is the WRONG
+    # region; the TRUE position is this same box shifted by the estimated
+    # overhang) or skipped_out_of_bounds (the box itself already says so) --
+    # still gets a crop: the full intended size, with config.background_
+    # fill_value standing in for the part that doesn't exist, so the low-mag
+    # crop and the real high-mag capture reviewed beside it cover the same
+    # field of view. no_plausible_match is deliberately excluded: that
+    # status means the match itself isn't trustworthy, independent of
+    # geometry, so it keeps the old "no crop when out of bounds" behaviour
+    # rather than risk masking a bad match behind a plausible-looking
+    # padded image.
+    if status != "error":
         low_stem = Path(low_path).stem
         high_stem = Path(high_path).stem
         low_ext = Path(low_path).suffix
         out_dir = pair_output_dir(output_root, sample_name, low_mag, high_mag) / "crops"
         out_path = out_dir / crop_filename(high_stem, low_stem, low_ext)
         if status == "out_of_frame":
-            # The in-bounds box is the wrong region; a crop left by an
-            # earlier run (before this pair was recognised as out of frame)
-            # must not linger for anything that globs crops/.
+            # Code review finding: `box.x_min` is only GUARANTEED to be
+            # within `config.verification.clamp_tolerance_px` of the true
+            # clamp boundary (see verification._clamp_side), not exactly
+            # equal to it -- using it directly as the shift origin can be
+            # off by up to that tolerance. The exact boundary each axis's
+            # overhang was measured against is max_x/max_y (the largest
+            # valid full-tile origin) on the clamped-high side, or 0 on the
+            # clamped-low side; overhang_x/overhang_y's sign (see
+            # OutOfFrameResult's docstring: positive = past right/bottom,
+            # negative = past left/top) says which, and an axis with no
+            # overhang (0) is left at its original clamped position.
+            max_x = bounds.image_width - box.width
+            max_y = bounds.image_height - box.height
+            intended_x_min = (
+                max_x + out_of_frame.overhang_x if out_of_frame.overhang_x > 0
+                else out_of_frame.overhang_x if out_of_frame.overhang_x < 0
+                else box.x_min
+            )
+            intended_y_min = (
+                max_y + out_of_frame.overhang_y if out_of_frame.overhang_y > 0
+                else out_of_frame.overhang_y if out_of_frame.overhang_y < 0
+                else box.y_min
+            )
+            intended_box = CropBox(
+                x_min=intended_x_min, y_min=intended_y_min,
+                x_max=intended_x_min + box.width - 1, y_max=intended_y_min + box.height - 1,
+            )
+            # Security review finding: remove any crop left by an earlier run
+            # BEFORE attempting the write, not after -- if write_padded_crop
+            # then raises (e.g. a genuine disk-full/permission-denied
+            # cv2.imwrite failure), a stale wrong-region crop must not
+            # survive at this path for something that globs crops/ to find,
+            # even though the manifest record correctly becomes status="error".
             out_path.unlink(missing_ok=True)
-        else:
+            write_padded_crop(low_img, intended_box, out_path, fill_value=config.background_fill_value)
+            output_crop_path = str(out_path)
+            crop_box = intended_box
+        elif status == "skipped_out_of_bounds":
+            intended_box = box
+            out_path.unlink(missing_ok=True)
+            write_padded_crop(low_img, box, out_path, fill_value=config.background_fill_value)
+            output_crop_path = str(out_path)
+        elif bounds.in_bounds:
             write_crop(low_img, box, out_path)
             output_crop_path = str(out_path)
+        # else: no_plausible_match with an out-of-bounds box -- no crop,
+        # matching the pre-Unit-U behaviour for this status exactly.
 
     return ManifestRecord(
         **common, pair_kind=pair_kind, status=status, confidence=confidence,
-        # Every diagnosable non-error status keeps the computed box; per
-        # plan §5 step 6 / §6's table, an out-of-bounds box is explicitly
-        # "logged with the invalid box for diagnostic purposes" -- only a
-        # genuine `error` (no box was ever successfully computed) has none.
-        # out_of_frame also carries no box: the in-bounds match is the WRONG
-        # region, and a box in the manifest invites a consumer to use it.
-        crop_box=box if status not in ("error", "out_of_frame") else None,
+        crop_box=crop_box,
         registration_method=registration_method, chain_hops=chain_hops,
         chain_intermediate_images=chain_intermediate_images, reason=reason, output_crop_path=output_crop_path,
+        intended_box=intended_box,
         out_of_frame_overhang_x=out_of_frame.overhang_x if status == "out_of_frame" else None,
         out_of_frame_overhang_y=out_of_frame.overhang_y if status == "out_of_frame" else None,
         sift_agreement=sift.agreement, sift_dx=sift.dx, sift_dy=sift.dy,

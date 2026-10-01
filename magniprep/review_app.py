@@ -10,15 +10,33 @@ mismatch there.
 
 Security posture (this module is what actually touches the network):
 - Binds to 127.0.0.1 by default -- a single local operator's tool, never
-  intended to be reachable from another machine.
-- The client never supplies a raw filesystem path. Every served image is
-  looked up server-side from a ReviewItem by pair_key (a sha256 hash the
-  client cannot forge into an arbitrary path), and the resolved path is
-  additionally checked to stay inside output_root/input_root before being
-  opened, as defense in depth (`_safe_resolve`).
+  intended to be reachable from another machine. `_request_allowed` also
+  refuses any request whose Host/Origin isn't this server itself, closing
+  the one way another origin's page could otherwise reach it (DNS
+  rebinding / cross-site POST) even though it's loopback-only.
+- Every served image is looked up server-side from a ReviewItem by
+  pair_key (a sha256 hash the client cannot forge into an arbitrary
+  path), and the resolved path is additionally checked to stay inside
+  output_root/input_root before being opened, as defense in depth
+  (`_safe_resolve`) -- EXCEPT for the three routes whose entire purpose is
+  choosing a folder from anywhere on disk: `/api/browse` (unconfined
+  directory listing, so "Choose folder" can navigate there), `/api/inspect-path`
+  (inspecting a client-supplied absolute path), and the matching branch of
+  `/api/run`. Those are intentionally unconfined (spec MAGNI-DOM-008
+  follow-up: "not hardcoded" to one pre-configured root -- the same Browse
+  panel as the in-root one, just not confined to it) -- safe only because
+  Host/Origin already limits who can call them to this server's own page,
+  i.e. the operator's own browser on the operator's own machine, which
+  already has direct filesystem access. Do not add a containment check here
+  without removing that carve-out's whole reason for existing.
 - The page renders reviewer notes via `textContent`, never `innerHTML`,
   so a note containing HTML/script content displays as plain text rather
-  than executing.
+  than executing. The unconfined `/api/browse` carve-out above additionally
+  depends on this for the Browse panel specifically: a folder name is now
+  attacker-plantable filesystem content (an extracted archive, a mounted
+  share) once browsing isn't confined to input_root, not just operator-owned
+  content -- review_ui_setup.py's rendering of entry/breadcrumb names must
+  keep using `textContent`, never `innerHTML`, or this carve-out stops being safe.
 - POST bodies are capped at MAX_BODY_BYTES before being read at all.
 """
 import json
@@ -34,7 +52,8 @@ import cv2
 
 from magniprep.chaining import ChainConfig
 from magniprep.config import PipelineConfig
-from magniprep.folder_browser import browse_folder, inspect_folder
+from magniprep.folder_browser import browse_any, inspect_absolute_folder, inspect_folder
+from magniprep.object_paths import load_registry, sample_root
 from magniprep.pipeline import run_sample
 from magniprep.registration import RegistrationConfig
 from magniprep.review_ui_setup import SETUP_CSS, SETUP_HTML, SETUP_JS
@@ -168,6 +187,12 @@ def make_handler(
     run_manager = run_manager or RunManager(
         input_root, output_root, decisions_path.parent / "backups", config, registration_config, chain_config,
     )
+    # Read from run_manager (its own single source of truth), not
+    # independently recomputed here -- a caller passing in a run_manager
+    # built with a different backup_root convention would otherwise make
+    # this handler's "already registered externally" checks silently read a
+    # different file than the one run_manager.start() actually writes to.
+    registry_path = run_manager.registry_path
     # Same defaults magniprep.cli's own batch entrypoint uses when no
     # explicit flags are passed -- reprocessing a pair should use the same
     # tunables the original run would have, absent any project mechanism
@@ -212,6 +237,16 @@ def make_handler(
                 if item.pair_key == pair_key:
                     return item
             return None
+
+        def _item_input_root(self, item: ReviewItem) -> Path:
+            """`item.low_image`/`item.high_image` are relative to the root the
+            sample was actually discovered under (pipeline.run_sample writes
+            them from `discovered.relative_path`), which is `input_root`
+            itself unless the sample was chosen via the native folder picker
+            from elsewhere on disk -- the same root run_manager/reprocess use
+            (magniprep.object_paths.sample_root), so images and manual
+            anchors resolve the exact folder the operator actually picked."""
+            return sample_root(input_root, item.sample, registry_path)
 
         def _send_json(self, payload, status: int = 200) -> None:
             body = json.dumps(payload).encode("utf-8")
@@ -321,12 +356,12 @@ def make_handler(
                 self._serve_resolved_image(resolved, query)
             elif parsed.path == "/images/high":
                 item = self._find_item(query.get("key", [None])[0])
-                resolved = _safe_resolve_relative(input_root, item.high_image) if item else None
+                resolved = _safe_resolve_relative(self._item_input_root(item), item.high_image) if item else None
                 self._serve_resolved_image(resolved, query)
             elif parsed.path == "/images/low":
                 item = self._find_item(query.get("key", [None])[0])
                 resolved = (
-                    _safe_resolve_relative(input_root, item.low_image)
+                    _safe_resolve_relative(self._item_input_root(item), item.low_image)
                     if item and item.low_image else None
                 )
                 self._serve_resolved_image(resolved, query)
@@ -335,8 +370,11 @@ def make_handler(
 
         def _handle_browse(self, query: dict) -> None:
             try:
-                listing = browse_folder(input_root, query.get("path", [""])[0], run_manager.processed_names())
-            except ValueError as exc:  # includes PathOutsideRootError
+                known_external = load_registry(registry_path)
+                listing = browse_any(
+                    input_root, query.get("path", [""])[0], run_manager.processed_names(), known_external,
+                )
+            except ValueError as exc:
                 self._send_json({"error": str(exc)}, 400)
                 return
             self._send_json(listing)
@@ -348,6 +386,22 @@ def make_handler(
                 return
             try:
                 report = inspect_folder(input_root, rel, run_manager.processed_names())
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, 400)
+                return
+            self._send_json(report)
+
+        def _handle_inspect_path(self) -> None:
+            payload = self._read_json_body()
+            if payload is None:
+                return
+            raw_path = payload.get("path")
+            if not isinstance(raw_path, str) or not raw_path:
+                self._send_json({"error": "path is required"}, 400)
+                return
+            try:
+                known_external = load_registry(registry_path)
+                report = inspect_absolute_folder(input_root, raw_path, run_manager.processed_names(), known_external)
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, 400)
                 return
@@ -466,7 +520,7 @@ def make_handler(
                 self.send_error(404, "unknown pair_key")
                 return
             try:
-                preview = preview_manual_anchor(item, request, input_root)
+                preview = preview_manual_anchor(item, request, self._item_input_root(item))
             except (ValueError, OSError, OverflowError) as e:
                 self.send_error(400, str(e))
                 return
@@ -495,9 +549,10 @@ def make_handler(
                 return
             try:
                 updated = apply_manual_anchor(
-                    item=item, request=request, input_root=input_root, output_root=output_root,
+                    item=item, request=request, input_root=self._item_input_root(item), output_root=output_root,
                     decisions_path=decisions_path, run_id=_run_id("manual-anchor"),
                     pipeline_version=config.pipeline_version, actor="human",
+                    background_fill_value=config.background_fill_value,
                 )
             except (ValueError, OSError, OverflowError) as e:
                 self.send_error(400, str(e))
@@ -586,6 +641,9 @@ def make_handler(
                 # Only starts a background worker; must not queue behind write_lock.
                 self._handle_run()
                 return
+            if parsed.path == "/api/inspect-path":
+                self._handle_inspect_path()
+                return
             if parsed.path not in ("/api/review", "/api/manual-anchor", "/api/reprocess", "/api/reset"):
                 self.send_error(404)
                 return
@@ -650,6 +708,7 @@ _INDEX_HTML = """<!doctype html>
   .verify-badge.disagree { background: #40241e; color: #f2a08b; }
   .verify-badge.agree { background: #1e3a30; color: #7fd6a6; }
   .verify-badge.out_of_frame { background: #402f1e; color: #e0b878; }
+  .verify-badge.padded { background: #26303a; color: #8fb4d6; }
   .no-crop { display: flex; align-items: center; justify-content: center; text-align: center; min-height: 12rem;
     padding: 1rem; border: 1px dashed #5a4a2c; border-radius: 6px; background: #1d1b17; color: #e0b878;
     font-size: .85rem; }
@@ -864,9 +923,18 @@ function noCropFigure(item) {
   const fig = document.createElement("figure");
   const box = document.createElement("div");
   box.className = "no-crop";
-  box.textContent =
-    "No crop: this tile extends past the low-mag frame (" + describeOverhang(item) + "), " +
-    "so the automatic pass wrote no crop. Place it by hand with Manual anchor (only the part inside the frame is cropped), or leave it out.";
+  // Unit U: a FRESH out_of_frame or skipped_out_of_bounds record now
+  // always gets a (padded) crop, so this function is reached only for
+  // "error" (no box was ever computed), a no_plausible_match box with no
+  // overlap with the low-mag image at all, or a legacy out_of_frame
+  // record still on disk from a run before Unit U existed (review_store's
+  // load_review_queue keeps those in the queue on purpose -- see its own
+  // comment -- even though they have no crop file).
+  box.textContent = item.status === "error"
+    ? "No crop: the pipeline could not compute a crop box for this tile at all. Place it by hand with Manual anchor, or leave it out."
+    : item.status === "out_of_frame"
+      ? "No crop: this tile extends past the low-mag frame (" + describeOverhang(item) + "), from a run before padded crops existed. Place it by hand with Manual anchor, or reprocess this pair to get a padded crop."
+      : "No crop: the computed box doesn't overlap the low-mag image at all, so there is nothing to show. Place it by hand with Manual anchor, or leave it out.";
   const frame = document.createElement("div");
   frame.className = "image-frame";
   frame.appendChild(box);
@@ -904,6 +972,8 @@ function renderCard(item) {
   if (verify) h2.appendChild(verify);
   const layout = layoutBadge(item);
   if (layout) h2.appendChild(layout);
+  const padded = paddedBadge(item);
+  if (padded) h2.appendChild(padded);
   card.appendChild(h2);
 
   const meta = document.createElement("div");
@@ -989,10 +1059,13 @@ function renderCard(item) {
     }
     submitDecision(item, "manual_needed", textarea.value, allBtns);
   };
-  // An out_of_frame pair has no crop: Accept has nothing to accept and
-  // Regenerate is a no-op. Only "Manual needed" applies -- plus the manual
-  // anchor button below, since a partial crop can still be placed by hand.
-  const actionable = item.status === "out_of_frame" ? [manualBtn] : [acceptBtn, regenBtn, manualBtn];
+  // A pair with no algorithm crop at all (error, or a no_plausible_match
+  // box with no overlap with the frame) has nothing to Accept or
+  // Regenerate -- only "Manual needed" applies, plus the manual anchor
+  // button below. Every other status, including out_of_frame and
+  // skipped_out_of_bounds, now always has a (possibly padded) crop (Unit
+  // U), so those actions apply normally again.
+  const actionable = item.output_crop_path ? [acceptBtn, regenBtn, manualBtn] : [manualBtn];
   allBtns.push(...actionable);
   for (const b of actionable) btns.appendChild(b);
   row.appendChild(btns);
@@ -1031,7 +1104,7 @@ function imgFigure(src, caption, partial, onOpen) {
   const fig = document.createElement("figure");
   const frame = document.createElement("div");
   frame.className = "image-frame";
-  if (partial) {
+  if (partial && !partial.isPadded) {
     frame.classList.add("partial-crop");
     frame.style.width = `${partial.widthPct}%`;
     frame.style.aspectRatio = partial.aspect;
@@ -1044,7 +1117,11 @@ function imgFigure(src, caption, partial, onOpen) {
   frame.appendChild(img);
   fig.appendChild(frame);
   const cap = document.createElement("figcaption");
-  cap.textContent = partial ? `${caption} (partial: ${Math.round(partial.areaPct)}% of the tile exists)` : caption;
+  cap.textContent = !partial
+    ? caption
+    : partial.isPadded
+      ? `${caption} (includes background padding)`
+      : `${caption} (partial: ${Math.round(partial.areaPct)}% of the tile exists)`;
   fig.appendChild(cap);
   return fig;
 }
@@ -1135,7 +1212,33 @@ function closeImageModal() {
   if (imageModal) imageModal.close();
 }
 
-// Share of the full tile a partial crop covers, for sizing its frame.
+// Unit U: whenever a crop includes synthetic background-fill pixels,
+// its crop_box is written at exactly intended_box's size (the missing
+// part is filled in, not cropped away). A record from before Unit U
+// existed instead has a crop_box genuinely narrower than intended_box
+// (the overhanging part was never written at all) -- isPaddedCrop tells
+// the two apart so the UI can show "padded" vs. narrow the frame.
+function isPaddedCrop(item) {
+  const tile = item.intended_box;
+  const crop = item.crop_box;
+  if (!tile || !crop) return false;
+  return crop.x_max - crop.x_min === tile.x_max - tile.x_min
+    && crop.y_max - crop.y_min === tile.y_max - tile.y_min;
+}
+
+function paddedBadge(item) {
+  if (!isPaddedCrop(item)) return null;
+  const badge = document.createElement("span");
+  badge.className = "verify-badge padded";
+  badge.textContent = "Padded";
+  badge.title = "Part of this crop is synthetic background fill -- the real tile extends past the low-mag image's edge here.";
+  return badge;
+}
+
+// Share of the full tile a partial crop covers, for sizing its frame --
+// only meaningful for a legacy (pre-Unit-U) narrower crop_box; a padded
+// crop is always the tile's full size (widthPct/areaPct 100) and renders
+// in the normal shared frame instead.
 function partialPlacement(item) {
   const tile = item.intended_box;
   const crop = item.crop_box;
@@ -1144,7 +1247,10 @@ function partialPlacement(item) {
   const th = tile.y_max - tile.y_min + 1;
   const cw = crop.x_max - crop.x_min + 1;
   const ch = crop.y_max - crop.y_min + 1;
-  return { widthPct: cw / tw * 100, aspect: `${cw} / ${ch}`, areaPct: (cw * ch) / (tw * th) * 100 };
+  return {
+    widthPct: cw / tw * 100, aspect: `${cw} / ${ch}`, areaPct: (cw * ch) / (tw * th) * 100,
+    isPadded: isPaddedCrop(item),
+  };
 }
 
 async function submitDecision(item, decision, notes, allBtns) {
@@ -1353,7 +1459,8 @@ function renderPreviewStatus(preview, setStatus) {
     const pct = Math.round(preview.visible_fraction * 100);
     setStatus(
       `Partial crop: the tile runs ${describeOverflow(preview.overflow)}, so only ${pct}% of it ` +
-      "exists in the low-mag image. Apply will crop just that part (no padding).", "ok");
+      "exists in the low-mag image. Apply will still produce the tile's full-size crop, filling the " +
+      "rest with background padding.", "ok");
     return true;
   }
   setStatus(

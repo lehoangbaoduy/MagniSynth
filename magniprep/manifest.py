@@ -44,8 +44,13 @@ class ManifestRecord:
     # Overhang is signed pixels the tile extends past the low-mag frame per
     # axis (positive = past the right/bottom edge, negative = past the
     # left/top edge); only set when status == "out_of_frame".
-    # Unit P: for a manual anchor that overhangs the low-mag frame, the full
-    # box the anchor implied (crop_box then holds only the in-frame part).
+    # Set whenever a crop's box legitimately extends past the low-mag frame:
+    # a manual anchor overhang (Unit P), or an automatic out_of_frame/
+    # skipped_out_of_bounds match (Unit U). Since Unit U, crop_box equals
+    # intended_box exactly in that case (the written crop is the full
+    # intended size, padded) -- a record written before Unit U existed may
+    # instead have crop_box genuinely narrower than intended_box (only the
+    # in-frame part was cropped; nothing padded).
     intended_box: CropBox | None = None
     # Unit O: where the neighbour-tile layout suggests the tile sits on the
     # low-mag frame (suggest-only; may be off-frame). None when not computed.

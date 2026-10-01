@@ -85,11 +85,30 @@ class TestBrowseAndInspectRoutes:
         assert status == 200
         assert [(e["name"], e["looks_like_object"]) for e in body["entries"]] == [
             ("Bee", True), ("Hydrilla", True), ("Junk", False)]
+        assert body["is_data_root"] is True
 
-    def test_browse_refuses_a_path_outside_the_data_root(self, srv):
-        for bad in ("..", "../..", "%2Fetc"):
+    def test_browse_refuses_a_non_absolute_non_empty_path(self, srv):
+        # A relative path is refused -- not resolved against the server's own
+        # cwd -- while an absolute one is intentionally allowed (below):
+        # "Choose folder" (spec MAGNI-DOM-008 follow-up) is deliberately not
+        # confined to the data root, same carve-out as /api/inspect-path.
+        for bad in ("..", "../..", "relative/path"):
             status, _ = srv.get(f"/api/browse?path={bad}")
             assert status == 400
+
+    def test_browse_can_list_a_folder_outside_the_data_root(self, srv, tmp_path):
+        outside = tmp_path / "elsewhere"
+        (outside / "Widget").mkdir(parents=True)
+        status, body = srv.get(f"/api/browse?path={urllib.parse.quote(str(outside))}")
+        assert status == 200
+        assert [e["name"] for e in body["entries"]] == ["Widget"]
+        assert body["is_data_root"] is False
+
+    def test_the_data_root_itself_is_flagged_when_browsing_its_parent(self, srv):
+        status, body = srv.get(f"/api/browse?path={urllib.parse.quote(str(srv.input_root.parent))}")
+        assert status == 200
+        entry = next(e for e in body["entries"] if e["name"] == srv.input_root.name)
+        assert entry["is_data_root"] is True
 
     def test_inspect_returns_the_structure_report(self, srv):
         status, body = srv.get("/api/inspect?path=Bee")

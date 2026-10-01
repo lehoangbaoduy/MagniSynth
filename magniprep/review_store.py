@@ -69,8 +69,11 @@ class ReviewItem:
     sift_dx: float | None = None
     sift_dy: float | None = None
     sift_inliers: int | None = None
-    # Unit P: the full box a manual anchor implied when it overhangs the
-    # low-mag frame (crop_box then holds only the in-frame part).
+    # Set whenever padding was applied (Unit P manual-anchor overhang, or
+    # Unit U automatic out_of_frame/skipped_out_of_bounds) -- crop_box then
+    # equals intended_box exactly, except for a record written before Unit
+    # U existed, where crop_box is genuinely narrower (only the in-frame
+    # part was ever cropped).
     intended_box: CropBox | None = None
     # Unit O: neighbour-tile layout suggestion (low-mag pixels), if computed.
     layout_x: int | None = None

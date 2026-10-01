@@ -104,13 +104,39 @@ class TestIndexHtmlLayout:
         assert "--img-scale" not in _INDEX_HTML
         assert ".images { grid-template-columns: 1fr; }" not in _INDEX_HTML
 
-    def test_a_partial_crop_is_shown_whole_not_padded_and_images_default_to_fitting_the_window(self):
-        # The crop is drawn in full at the same scale as the tile (narrower,
-        # not padded with a dark strip); the default image width fills the
-        # window once at load, and a Fit button re-fits it on demand.
+    def test_images_default_to_fitting_the_window_and_a_legacy_partial_crop_still_narrows_its_frame(self):
+        # Unit U: a crop written before background padding existed can still
+        # have a crop_box genuinely narrower than intended_box (the missing
+        # part was never written at all) -- that legacy shape still narrows
+        # its frame to match, via the same partial-crop machinery. The
+        # default image width fills the window once at load, and a Fit
+        # button re-fits it on demand.
         for needle in ("fitImageWidth", "imgFit", "partial-crop"):
             assert needle in _INDEX_HTML, needle
         assert "img.classList.add(\"partial\")" not in _INDEX_HTML
+
+    def test_a_legacy_out_of_frame_record_with_no_crop_describes_the_overhang_not_a_generic_message(self):
+        # Code review finding: a manifest written before Unit U existed can
+        # have status="out_of_frame" with no crop file at all (review_store's
+        # load_review_queue deliberately keeps those in the queue). That is
+        # NOT "the box doesn't overlap the frame at all" -- by definition an
+        # out_of_frame match's clamped position IS in-bounds, just the wrong
+        # region -- so noCropFigure must say so distinctly rather than
+        # reusing the generic no-overlap wording.
+        assert "from a run before padded crops existed" in _INDEX_HTML
+
+    def test_padded_crops_show_a_badge_and_the_preview_explains_padding_not_shrinking(self):
+        # Unit U: a crop whose box was reconstructed past the low-mag frame
+        # (out_of_frame, skipped_out_of_bounds, or a manual-anchor overhang)
+        # is now written at its full intended size with synthetic
+        # background-fill pixels, not shrunk to only the part that exists --
+        # the manual-anchor preview must describe that instead of the old
+        # "(no padding)" wording, and a padded crop must be visibly flagged
+        # so a reviewer knows part of it is synthetic, not a real capture.
+        assert "no padding" not in _INDEX_HTML
+        assert "background padding" in _INDEX_HTML
+        assert "paddedBadge" in _INDEX_HTML
+        assert "isPaddedCrop" in _INDEX_HTML
 
     def test_clicking_an_image_opens_a_full_resolution_modal_viewer(self):
         for needle in (
@@ -172,9 +198,9 @@ class TestIndexHtmlLayout:
 
     def test_cards_surface_sift_agreement_and_out_of_frame_and_sort_disagreements_first(self):
         # Unit K: SIFT disagreement is a badge + sort-to-top (status and
-        # crops unchanged); out_of_frame cards have no crop, so they explain
-        # why instead of showing a broken image or offering actions that
-        # cannot work.
+        # crops unchanged). Unit U: out_of_frame cards now always have a
+        # (padded) crop; "No crop" still applies to the remaining no-crop
+        # cases (error, or a no_plausible_match box with no overlap at all).
         assert "sift_agreement" in _INDEX_HTML
         assert "disagree" in _INDEX_HTML
         assert "sortDisagreementsFirst" in _INDEX_HTML

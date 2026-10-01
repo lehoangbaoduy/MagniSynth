@@ -1,14 +1,18 @@
-"""Tests for magniprep.folder_browser (Unit S, MAGNI-DOM-008): the server-side
-folder browser and structure check behind the landing screen.
+"""Tests for magniprep.folder_browser (Unit S, MAGNI-DOM-008, and its
+follow-up: "Choose folder" is the same browser as the in-root one, just not
+confined to it).
 
-A browser cannot hand the server a real filesystem path, so the server lists
-folders itself -- but ONLY under the configured data root. Every path from the
-client is resolved and must stay inside that root (no absolute paths, `..`,
-or symlinks out).
+`resolve_under`/`inspect_folder` stay confined to the configured data root --
+every path from the client must resolve to stay inside it (no absolute
+paths, `..`, or symlinks out). `browse_any`/`inspect_absolute_folder` are
+deliberately unconfined (see their own docstrings and review_app.py's
+"Security posture" section for why that's safe).
 """
+from pathlib import Path
+
 import pytest
 
-from magniprep.folder_browser import PathOutsideRootError, browse_folder, inspect_folder, resolve_under
+from magniprep.folder_browser import PathOutsideRootError, browse_any, inspect_folder, resolve_under
 
 
 def _touch(root, *rels):
@@ -46,51 +50,6 @@ class TestResolveUnder:
     def test_a_nul_byte_is_refused(self, tmp_path):
         with pytest.raises(PathOutsideRootError):
             resolve_under(tmp_path, "a\x00b")
-
-
-class TestBrowseFolder:
-    def test_lists_subfolders_only_sorted_and_flags_object_like_ones(self, tmp_path):
-        _touch(tmp_path, *[f"Honeybee/{f}" for f in STANDARD])
-        _touch(tmp_path, "Notes/readme.txt", "loose_file.bmp")
-        listing = browse_folder(tmp_path, "")
-        assert [e["name"] for e in listing["entries"]] == ["Honeybee", "Notes"]
-        assert [e["looks_like_object"] for e in listing["entries"]] == [True, False]
-        assert listing["path"] == "" and listing["parent"] is None
-        assert listing["entries"][0]["path"] == "Honeybee"
-
-    def test_hidden_folders_are_not_listed(self, tmp_path):
-        (tmp_path / ".git").mkdir()
-        (tmp_path / "Visible").mkdir()
-        assert [e["name"] for e in browse_folder(tmp_path, "")["entries"]] == ["Visible"]
-
-    def test_a_nested_listing_has_breadcrumbs_and_a_parent(self, tmp_path):
-        (tmp_path / "projects" / "Honeybee").mkdir(parents=True)
-        listing = browse_folder(tmp_path, "projects")
-        assert listing["parent"] == ""
-        assert listing["breadcrumbs"] == [{"name": "projects", "path": "projects"}]
-        assert listing["entries"][0]["path"] == "projects/Honeybee"
-
-    def test_marks_folders_that_already_have_results(self, tmp_path):
-        (tmp_path / "A").mkdir()
-        (tmp_path / "B").mkdir()
-        listing = browse_folder(tmp_path, "", processed=frozenset({"B"}))
-        assert [(e["name"], e["processed"]) for e in listing["entries"]] == [("A", False), ("B", True)]
-
-    def test_a_very_long_listing_is_capped_and_says_so(self, tmp_path):
-        for i in range(12):
-            (tmp_path / f"d{i:02}").mkdir()
-        listing = browse_folder(tmp_path, "", max_entries=5)
-        assert len(listing["entries"]) == 5 and listing["truncated"] is True
-
-    def test_browsing_a_file_or_a_missing_folder_is_an_error(self, tmp_path):
-        _touch(tmp_path, "f.txt")
-        for rel in ("f.txt", "nope"):
-            with pytest.raises(ValueError):
-                browse_folder(tmp_path, rel)
-
-    def test_browsing_outside_the_root_is_refused(self, tmp_path):
-        with pytest.raises(PathOutsideRootError):
-            browse_folder(tmp_path, "..")
 
 
 class TestInspectFolder:
@@ -193,3 +152,244 @@ def test_an_unreadable_level_folder_is_reported_not_raised(tmp_path, monkeypatch
     monkeypatch.setattr(Path, "iterdir", flaky)
     report = inspect_folder(tmp_path, "S")
     assert report["ok"] is False
+
+
+class TestInspectAbsoluteFolder:
+    """Unit S follow-up: the native 'Choose folder' picker hands back an
+    absolute path that may be anywhere on disk, not just under the data
+    root -- inspect_absolute_folder validates it the same way regardless."""
+
+    def test_a_folder_inside_the_root_behaves_like_inspect_folder(self, tmp_path):
+        from magniprep.folder_browser import inspect_absolute_folder
+
+        root = tmp_path / "root"
+        _touch(root, "Bee/5x.bmp", "Bee/10x/10x_1.bmp")
+        by_rel = inspect_folder(root, "Bee")
+        by_abs = inspect_absolute_folder(root, root / "Bee")
+        assert by_abs["name"] == by_rel["name"] == "Bee"
+        assert by_abs["ok"] == by_rel["ok"] is True
+        assert by_abs["external"] is False
+
+    def test_a_folder_outside_the_root_is_named_by_its_own_basename(self, tmp_path):
+        from magniprep.folder_browser import inspect_absolute_folder
+
+        root = tmp_path / "root"
+        root.mkdir()
+        external = tmp_path / "elsewhere" / "Widget"
+        _touch(external, "5x.bmp", "10x/10x_1.bmp")
+        report = inspect_absolute_folder(root, external)
+        assert report["name"] == "Widget" and report["ok"] is True
+        assert report["external"] is True
+        assert report["absolute_path"] == str(external.resolve())
+
+    def test_an_invalid_external_folder_is_reported_not_raised(self, tmp_path):
+        from magniprep.folder_browser import inspect_absolute_folder
+
+        root = tmp_path / "root"
+        root.mkdir()
+        external = tmp_path / "elsewhere" / "Empty"
+        external.mkdir(parents=True)
+        report = inspect_absolute_folder(root, external)
+        assert report["ok"] is False and report["problems"][0]["code"] == "no_levels"
+
+    def test_a_missing_folder_or_a_file_is_an_error(self, tmp_path):
+        from magniprep.folder_browser import inspect_absolute_folder
+
+        root = tmp_path / "root"
+        root.mkdir()
+        _touch(tmp_path, "a_file.txt")
+        for bad in (tmp_path / "nope", tmp_path / "a_file.txt"):
+            with pytest.raises(ValueError):
+                inspect_absolute_folder(root, bad)
+
+    def test_picking_the_data_root_itself_is_an_error(self, tmp_path):
+        from magniprep.folder_browser import inspect_absolute_folder
+
+        root = tmp_path / "root"
+        root.mkdir()
+        with pytest.raises(ValueError):
+            inspect_absolute_folder(root, root)
+
+    def test_two_different_external_folders_with_the_same_name_conflict(self, tmp_path):
+        from magniprep.folder_browser import inspect_absolute_folder
+
+        root = tmp_path / "root"
+        root.mkdir()
+        first = tmp_path / "a" / "Widget"
+        second = tmp_path / "b" / "Widget"
+        _touch(first, "5x.bmp", "10x/10x_1.bmp")
+        _touch(second, "5x.bmp", "10x/10x_1.bmp")
+        known = {"Widget": str(first.resolve())}
+        report = inspect_absolute_folder(root, second, known_external=known)
+        assert report["ok"] is False
+        assert any(p["code"] == "name_conflict" for p in report["problems"])
+
+    def test_re_picking_the_same_external_folder_is_not_a_conflict(self, tmp_path):
+        from magniprep.folder_browser import inspect_absolute_folder
+
+        root = tmp_path / "root"
+        root.mkdir()
+        external = tmp_path / "elsewhere" / "Widget"
+        _touch(external, "5x.bmp", "10x/10x_1.bmp")
+        known = {"Widget": str(external.resolve())}
+        report = inspect_absolute_folder(root, external, known_external=known)
+        assert report["ok"] is True
+
+
+class TestExternalFolderGuards:
+    def test_picking_the_filesystem_root_or_an_empty_named_folder_is_refused(self, tmp_path):
+        from magniprep.folder_browser import inspect_absolute_folder
+
+        root = tmp_path / "root"
+        root.mkdir()
+        with pytest.raises(ValueError):
+            inspect_absolute_folder(root, Path("/"))
+
+    def test_a_relative_path_is_refused_not_silently_resolved_against_cwd(self, tmp_path):
+        from magniprep.folder_browser import inspect_absolute_folder
+
+        root = tmp_path / "root"
+        root.mkdir()
+        with pytest.raises(ValueError):
+            inspect_absolute_folder(root, "some/relative/path")
+
+    def test_the_conflict_message_does_not_leak_the_other_folders_path(self, tmp_path):
+        from magniprep.folder_browser import inspect_absolute_folder
+
+        root = tmp_path / "root"
+        root.mkdir()
+        first = tmp_path / "a" / "Widget"
+        second = tmp_path / "b" / "Widget"
+        _touch(second, "5x.bmp", "10x/10x_1.bmp")
+        known = {"Widget": str(first.resolve())}
+        report = inspect_absolute_folder(root, second, known_external=known)
+        message = next(p["message"] for p in report["problems"] if p["code"] == "name_conflict")
+        assert str(first) not in message
+
+
+class TestBrowseAny:
+    """Unit S follow-up (revised): 'Choose folder' is the same folder browser
+    as the in-root one, just not confined to `input_root` -- so it needs its
+    own unconfined listing, `browse_any`, that the setup screen's Browse
+    panel uses for every navigation, in-root or not."""
+
+    def test_the_default_view_lists_the_data_root_itself(self, tmp_path):
+        root = tmp_path / "root"
+        _touch(root, *[f"Honeybee/{f}" for f in STANDARD])
+        _touch(root, "loose_file.bmp")
+        listing = browse_any(root)
+        assert listing["path"] == str(root.resolve())
+        assert listing["is_data_root"] is True
+        assert [e["name"] for e in listing["entries"]] == ["Honeybee"]
+        assert listing["entries"][0]["looks_like_object"] is True
+        assert listing["entries"][0]["path"] == str((root / "Honeybee").resolve())
+
+    def test_hidden_folders_are_not_listed(self, tmp_path):
+        root = tmp_path / "root"
+        root.mkdir()
+        (root / ".git").mkdir()
+        (root / "Visible").mkdir()
+        assert [e["name"] for e in browse_any(root)["entries"]] == ["Visible"]
+
+    def test_can_navigate_outside_the_data_root(self, tmp_path):
+        root = tmp_path / "root"
+        root.mkdir()
+        outside = tmp_path / "elsewhere"
+        (outside / "Widget").mkdir(parents=True)
+        listing = browse_any(root, str(outside))
+        assert listing["path"] == str(outside.resolve())
+        assert listing["is_data_root"] is False
+        assert [e["name"] for e in listing["entries"]] == ["Widget"]
+
+    def test_a_child_that_is_itself_the_data_root_is_flagged(self, tmp_path):
+        root = tmp_path / "parent" / "root"
+        root.mkdir(parents=True)
+        (tmp_path / "parent" / "Sibling").mkdir()
+        listing = browse_any(root, str(root.parent))
+        flags = {e["name"]: e["is_data_root"] for e in listing["entries"]}
+        assert flags == {"root": True, "Sibling": False}
+
+    def test_an_in_root_entry_is_tagged_processed_by_its_relative_name(self, tmp_path):
+        root = tmp_path / "root"
+        _touch(root, "A/5x.bmp", "B/5x.bmp")
+        listing = browse_any(root, processed=frozenset({"B"}))
+        assert {e["name"]: e["processed"] for e in listing["entries"]} == {"A": False, "B": True}
+
+    def test_an_out_of_root_entry_is_tagged_processed_via_the_registry(self, tmp_path):
+        root = tmp_path / "root"
+        root.mkdir()
+        external = tmp_path / "elsewhere"
+        (external / "Gadget").mkdir(parents=True)
+        listing = browse_any(root, str(external), known_external={"Gadget": str((external / "Gadget").resolve())})
+        assert next(e for e in listing["entries"] if e["name"] == "Gadget")["processed"] is True
+
+    def test_the_parent_field_lets_the_caller_step_up_past_the_data_root(self, tmp_path):
+        root = tmp_path / "parent" / "root"
+        root.mkdir(parents=True)
+        listing = browse_any(root)
+        assert listing["parent"] == str(root.parent.resolve())
+
+    def test_the_filesystem_root_has_no_parent(self, tmp_path):
+        listing = browse_any(tmp_path, "/")
+        assert listing["parent"] is None
+
+    def test_breadcrumbs_cover_every_path_segment(self, tmp_path):
+        root = tmp_path / "a" / "b"
+        root.mkdir(parents=True)
+        listing = browse_any(root)
+        assert listing["breadcrumbs"][-1] == {"name": "b", "path": str(root.resolve())}
+        assert listing["breadcrumbs"][-2]["path"] == str(root.resolve().parent)
+
+    def test_a_very_long_listing_is_capped_and_says_so(self, tmp_path):
+        root = tmp_path / "root"
+        for i in range(12):
+            (root / f"d{i:02}").mkdir(parents=True)
+        listing = browse_any(root, max_entries=5)
+        assert len(listing["entries"]) == 5 and listing["truncated"] is True
+
+    def test_browsing_a_file_or_a_missing_folder_is_an_error(self, tmp_path):
+        root = tmp_path / "root"
+        _touch(root, "f.txt")
+        for bad in (str(root / "f.txt"), str(root / "nope")):
+            with pytest.raises(ValueError):
+                browse_any(root, bad)
+
+    def test_a_non_empty_relative_path_is_refused_not_resolved_against_cwd(self, tmp_path):
+        for bad in ("..", "../..", "relative/path"):
+            with pytest.raises(ValueError):
+                browse_any(tmp_path, bad)
+
+    def test_a_nul_byte_is_refused(self, tmp_path):
+        with pytest.raises(ValueError):
+            browse_any(tmp_path, "a\x00b")
+
+
+class TestSymlinkLoopsAreRefusedNotRaised:
+    """Security-review finding: Path.resolve() raises RuntimeError (not
+    OSError/ValueError) on a self-referential symlink. Every one of these
+    functions now accepts a client-supplied path that may point anywhere on
+    disk -- including into an extracted archive or mounted share the operator
+    didn't create -- so a symlink loop must come back as an ordinary
+    ValueError, not an uncaught RuntimeError that kills the request."""
+
+    def test_browse_any_refuses_a_symlink_loop(self, tmp_path):
+        loop = tmp_path / "loop"
+        loop.symlink_to(loop)
+        with pytest.raises(ValueError):
+            browse_any(tmp_path, str(loop))
+
+    def test_resolve_under_refuses_a_symlink_loop(self, tmp_path):
+        loop = tmp_path / "loop"
+        loop.symlink_to(loop)
+        with pytest.raises(PathOutsideRootError):
+            resolve_under(tmp_path, "loop")
+
+    def test_inspect_absolute_folder_refuses_a_symlink_loop(self, tmp_path):
+        from magniprep.folder_browser import inspect_absolute_folder
+
+        root = tmp_path / "root"
+        root.mkdir()
+        loop = tmp_path / "loop"
+        loop.symlink_to(loop)
+        with pytest.raises(ValueError):
+            inspect_absolute_folder(root, loop)

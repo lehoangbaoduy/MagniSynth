@@ -58,3 +58,12 @@ class PipelineConfig:
     verification: VerificationConfig = field(default_factory=VerificationConfig)
     # Unit O: neighbour-tile layout suggestions.
     layout: LayoutConfig = field(default_factory=LayoutConfig)
+    # Unit U: when a crop's correct position legitimately extends past the
+    # low-mag frame (an out_of_frame/skipped_out_of_bounds automatic match,
+    # or a manual anchor overhang), the written crop is padded out to the
+    # full intended size with this fill value instead of being shrunk or
+    # omitted, so it shares the same framing/background as the real
+    # high-mag capture reviewed beside it. 255 = white, matching this
+    # project's samples -- a dataset with a different background should
+    # override it.
+    background_fill_value: int = 255
