@@ -286,8 +286,8 @@ class TestRegisterAgainstRealImagesSyntheticGroundTruth:
     5120x3840 images; see progress doc for the actual measured runtime and
     any accuracy numbers worth recording."""
 
-    @classmethod
     @pytest.fixture(scope="class")
+    @classmethod
     def hydrilla_5x(cls):
         return load_grayscale(FIXTURE_ROOT / "Hydrilla Verticillata Leaf" / "5x.tif")
 

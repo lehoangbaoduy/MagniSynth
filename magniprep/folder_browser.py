@@ -54,6 +54,10 @@ def resolve_under(root: Path, rel: str) -> Path:
         # loop -- a client-supplied path must come back as an ordinary
         # refusal, not an uncaught exception that kills the request.
         raise PathOutsideRootError(f"path could not be resolved: {rel!r}") from exc
+    if target.is_symlink():
+        # A fully resolved path is never a symlink; one that still is, is a loop
+        # (Python 3.13+ returns it unresolved instead of raising).
+        raise PathOutsideRootError(f"path could not be resolved: {rel!r}")
     if not target.is_relative_to(root_real):
         raise PathOutsideRootError(f"path is outside the data root: {rel!r}")
     return target
@@ -164,6 +168,8 @@ def confine(root: Path, raw: str) -> Path:
         target = candidate.resolve() if candidate.is_absolute() else (root_real / candidate).resolve()
     except (RuntimeError, OSError) as exc:
         raise PathOutsideRootError(f"path could not be resolved: {raw!r}") from exc
+    if target.is_symlink():  # an unresolved loop, see resolve_under
+        raise PathOutsideRootError(f"path could not be resolved: {raw!r}")
     if not target.is_relative_to(root_real):
         raise PathOutsideRootError(f"path is outside the data root: {raw!r}")
     return target

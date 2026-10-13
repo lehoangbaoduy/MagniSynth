@@ -76,8 +76,8 @@ class TestExtractOrderHint:
 
 @requires_real_fixtures
 class TestDiscoverSamplesRealFixtures:
-    @classmethod
     @pytest.fixture(scope="class")
+    @classmethod
     def samples(cls):
         return {s.name: s for s in discover_samples(FIXTURE_ROOT)}
 
