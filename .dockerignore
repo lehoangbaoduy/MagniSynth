@@ -1,0 +1,12 @@
+.venv
+.git
+.pytest_cache
+__pycache__
+output
+magnification images
+reviews
+MATLAB files
+tests
+plan
+deploy
+.playwright-mcp

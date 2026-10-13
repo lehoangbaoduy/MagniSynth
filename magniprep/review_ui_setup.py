@@ -118,6 +118,14 @@ SETUP_CSS = r"""
   .tab .count { color: #8d90a0; font-size: .75rem; margin-left: .4rem; font-weight: 400; }
   .workspace-bar { display: flex; gap: .75rem; align-items: center; margin-bottom: .75rem; flex-wrap: wrap; }
   .workspace-bar h1 { margin: 0; flex: 1; }
+  /* Hosted mode (see magniprep.hosted) disables the routes behind these buttons, and
+     only lets visitors open already-analysed folders inside the data root. */
+  .hosted #reprocessBtn, .hosted #resetBtn, .hosted .local-only { display: none; }
+  .hosted-only { display: none; }
+  .hosted .hosted-only { display: block; }
+  /* Sign out only exists when the passphrase gate is active. */
+  #signOut { display: none; }
+  .gated #signOut { display: inline-block; }
 """
 
 SETUP_HTML = r"""
@@ -141,8 +149,10 @@ SETUP_HTML = r"""
     <div>
       <div class="s-panel">
         <h2>Browse folders</h2>
-        <p class="s-hint">Click a folder's name to open it, or "Add" to choose it. Not just below the data
-          root -- click a breadcrumb to step up and browse anywhere else on disk.</p>
+        <p class="s-hint">Click a folder's name to open it, or "Add" to choose it.<span class="local-only"> Not just
+          below the data root -- click a breadcrumb to step up and browse anywhere else on disk.</span></p>
+        <p class="s-hint hosted-only">On this shared site you can open folders that are already analysed (tagged
+          below). New analyses are run on the owner's machine.</p>
         <div class="s-crumbs" id="crumbs"></div>
         <ul class="s-list" id="browseList"></ul>
         <div class="s-error" id="browseError"></div>
@@ -437,7 +447,7 @@ async function showConfirm() {
       const box = el("input", { type: "checkbox", id: "rerun-" + o.name });
       box.checked = setup.rerun.has(o.name);
       box.onchange = () => { box.checked ? setup.rerun.add(o.name) : setup.rerun.delete(o.name); };
-      li.appendChild(el("label", { for: "rerun-" + o.name }, box, el("span", { text: "Re-run (old results are backed up)" })));
+      li.appendChild(el("label", { for: "rerun-" + o.name, class: "local-only" }, box, el("span", { text: "Re-run (old results are backed up)" })));
     }
     rows.appendChild(li);
   }
@@ -525,8 +535,14 @@ function showSetup() {
   if (!setup.listing) browse("");
 }
 
+async function signOut() {
+  await fetch("/api/logout", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+  location.reload();
+}
+
 async function startApp() {
   fillTree(document.getElementById("expectedTree"), EXPECTED_TREE);
+  document.getElementById("signOut").onclick = signOut;
   document.getElementById("runBtn").onclick = showConfirm;
   document.getElementById("confirmBack").onclick = showSetup;
   document.getElementById("startBtn").onclick = startRun;
@@ -535,10 +551,14 @@ async function startApp() {
   document.getElementById("backToResults").onclick = () => enterWorkspace(setup.sessionObjects);
   const r = await fetchJson("/api/session");
   if (r.ok) {
+    document.body.classList.toggle("hosted", Boolean(r.body.hosted));
+    document.body.classList.toggle("gated", Boolean(r.body.gated));
     setup.rootName = r.body.input_root;
     setup.sessionObjects = r.body.objects;
     if (r.body.run.state === "running") { showRunning(r.body.run); pollRun(); return; }
-    if (r.body.objects.length) { await enterWorkspace(r.body.objects); return; }
+    // Hosted visitors always start by choosing folders; the objects left over from
+    // another visitor's choice are not theirs to be dropped into.
+    if (r.body.objects.length && !r.body.hosted) { await enterWorkspace(r.body.objects); return; }
   }
   showSetup();
 }

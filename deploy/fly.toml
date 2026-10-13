@@ -1,0 +1,23 @@
+# Fly.io config for the MagniSynth review app. Build from the repo root:
+#   flyctl deploy --config deploy/fly.toml --dockerfile deploy/Dockerfile .
+# The app name must be globally unique: change it before the first deploy.
+app = "magnisynth-review"
+primary_region = "iad"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Stop when idle (you pay for running time, and the volume either way).
+  # Sign-in sessions live in memory, so everyone signs in again after a stop.
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+[mounts]
+  source = "magni_data"
+  destination = "/data"
+  initial_size = "4gb"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

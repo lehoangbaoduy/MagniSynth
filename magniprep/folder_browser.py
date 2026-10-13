@@ -152,6 +152,74 @@ def browse_any(
     }
 
 
+def confine(root: Path, raw: str) -> Path:
+    """Resolve `raw` -- an absolute path or one relative to `root` -- to a real
+    path that is `root` or inside it. Symlinks are followed first, so one that
+    leads out of the root is refused like any other path outside it."""
+    if "\x00" in raw:
+        raise PathOutsideRootError(f"path is not allowed: {raw!r}")
+    root_real = Path(root).resolve()
+    candidate = Path(raw)
+    try:
+        target = candidate.resolve() if candidate.is_absolute() else (root_real / candidate).resolve()
+    except (RuntimeError, OSError) as exc:
+        raise PathOutsideRootError(f"path could not be resolved: {raw!r}") from exc
+    if not target.is_relative_to(root_real):
+        raise PathOutsideRootError(f"path is outside the data root: {raw!r}")
+    return target
+
+
+def relative_object_name(root: Path, raw: str) -> str:
+    """The root-relative name of the object folder `raw` points at (the form
+    `inspect_folder` and the manifests use). Refuses the root itself."""
+    name = _rel_posix(root, confine(root, raw))
+    if not name:
+        raise ValueError("this is the data root itself, not a single object")
+    return name
+
+
+def _inside_root_crumbs(root_real: Path, folder: Path) -> list[dict]:
+    """Breadcrumbs strictly below the root: the root is where a visitor starts, not a step."""
+    crumbs, acc = [], root_real
+    for part in folder.relative_to(root_real).parts:
+        acc = acc / part
+        crumbs.append({"name": part, "path": str(acc)})
+    return crumbs
+
+
+def browse_within(
+    input_root: Path, path: str = "", processed: frozenset[str] = frozenset(), max_entries: int = MAX_BROWSE_ENTRIES,
+) -> dict:
+    """`browse_any`, confined to `input_root`: a path outside it is refused,
+    sub-folders that are symlinks leading out are not listed, and there is no
+    way to step above the root (`parent` is None there, no breadcrumb for it)."""
+    root_real = Path(input_root).resolve()
+    folder = confine(root_real, path)
+    if not folder.is_dir():
+        raise ValueError(f"not a folder: {path!r}")
+    try:
+        children = [c for c in folder.iterdir() if c.is_dir() and not c.name.startswith(".")]
+    except OSError:
+        children = []
+    inside = []
+    for child in children:
+        try:
+            real = child.resolve()
+        except (RuntimeError, OSError):
+            continue
+        if real.is_relative_to(root_real):
+            inside.append(real)
+    inside.sort(key=lambda p: p.name.casefold())
+    return {
+        "path": str(folder),
+        "is_data_root": folder == root_real,
+        "parent": None if folder == root_real else str(folder.parent),
+        "breadcrumbs": _inside_root_crumbs(root_real, folder),
+        "entries": [_browse_entry(root_real, c, processed, None) for c in inside[:max_entries]],
+        "truncated": len(inside) > max_entries,
+    }
+
+
 def _problem(code: str, severity: str, message: str) -> dict:
     return {"code": code, "severity": severity, "message": message}
 

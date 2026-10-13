@@ -41,6 +41,7 @@ Security posture (this module is what actually touches the network):
 """
 import json
 import math
+import os
 import threading
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -52,7 +53,17 @@ import cv2
 
 from magniprep.chaining import ChainConfig
 from magniprep.config import PipelineConfig
-from magniprep.folder_browser import browse_any, inspect_absolute_folder, inspect_folder
+from magniprep.folder_browser import (
+    browse_any, browse_within, inspect_absolute_folder, inspect_folder, relative_object_name,
+)
+from magniprep.hosted import (
+    HOSTED_DISABLED_PATHS, HOSTED_RESPONSE_HEADERS, HostedConfig, actor_from_headers, build_hosted_config,
+    LOOPBACK_BIND_HOSTS, host_is_allowed, hosted_run_violation, origin_is_allowed, require_safe_bind,
+)
+from magniprep.login_page import LOGIN_HTML
+from magniprep.passphrase_gate import (
+    MAX_NAME_LENGTH, clean_identity, client_key, expired_session_cookie, session_cookie, session_token,
+)
 from magniprep.object_paths import load_registry, sample_root
 from magniprep.pipeline import run_sample
 from magniprep.registration import RegistrationConfig
@@ -62,6 +73,7 @@ from magniprep.review_actions import (
     AnchorRequest, ManualAnchorRequest, ManualPlacementRequest, apply_manual_anchor, preview_manual_anchor, reprocess_flagged_pairs,
 )
 from magniprep.review_store import (
+    DEFAULT_ACTOR,
     RESET_DECISION,
     ReviewItem,
     load_review_queue,
@@ -75,6 +87,7 @@ DISPLAY_WIDTH = 700
 MIN_REQUEST_WIDTH = 64
 MAX_REQUEST_WIDTH = 8192
 MAX_BODY_BYTES = 10_000
+PASSPHRASE_ENV_VAR = "MAGNIPREP_PASSPHRASE"  # hosted passphrase mode reads the secret from here
 JPEG_PARAMS = [cv2.IMWRITE_JPEG_QUALITY, 88]
 
 
@@ -180,6 +193,7 @@ def make_handler(
     registration_config: RegistrationConfig | None = None,
     chain_config: ChainConfig | None = None,
     run_manager: RunManager | None = None,
+    hosted: HostedConfig | None = None,
 ):
     output_root = Path(output_root)
     input_root = Path(input_root)
@@ -212,7 +226,15 @@ def make_handler(
     # single-operator tool, not a throughput-sensitive service.
     write_lock = threading.Lock()
 
+    gate = hosted.gate if hosted is not None else None
+
     class ReviewHandler(BaseHTTPRequestHandler):
+        def end_headers(self) -> None:
+            if hosted is not None:
+                for name, value in HOSTED_RESPONSE_HEADERS:
+                    self.send_header(name, value)
+            super().end_headers()
+
         def log_message(self, format, *args):
             pass  # single local operator -- the default stderr access log is just noise
 
@@ -248,11 +270,13 @@ def make_handler(
             anchors resolve the exact folder the operator actually picked."""
             return sample_root(input_root, item.sample, registry_path)
 
-        def _send_json(self, payload, status: int = 200) -> None:
+        def _send_json(self, payload, status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
             body = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            for name, value in (extra_headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -267,6 +291,15 @@ def make_handler(
             # A manual anchor rewrites a crop in place under the same URL.
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_login_page(self) -> None:
+            body = LOGIN_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
 
@@ -313,20 +346,97 @@ def make_handler(
             port = self.server.server_port
             names = {"127.0.0.1", "localhost", "[::1]", str(self.server.server_address[0])}
             allowed = {f"{n}:{port}" for n in names}
-            if self.headers.get("Host", "") not in allowed:
+            host = self.headers.get("Host", "")
+            if host not in allowed and not (hosted and host_is_allowed(host, hosted)):
                 self.send_error(403, "unexpected Host header")
                 return False
             origin = self.headers.get("Origin")
-            if check_origin and origin is not None and origin not in {f"http://{h}" for h in allowed}:
-                self.send_error(403, "cross-origin request refused")
-                return False
+            if check_origin and origin is not None:
+                local_origin = origin in {f"http://{h}" for h in allowed}
+                if not local_origin and not (hosted and origin_is_allowed(origin, hosted)):
+                    self.send_error(403, "cross-origin request refused")
+                    return False
             return True
+
+        def _route_disabled(self, path: str) -> bool:
+            """Hosted mode switches off the unconfined and destructive routes."""
+            if hosted is not None and path in HOSTED_DISABLED_PATHS:
+                self.send_error(403, "disabled in hosted mode")
+                return True
+            return False
+
+        def _write_actor(self) -> str | None:
+            """Who a write is attributed to; None means refuse it (hosted mode, no identity)."""
+            if hosted is None:
+                return DEFAULT_ACTOR
+            if gate is not None:
+                name = self._gate_user()
+                if name is None:
+                    self.send_error(401, "sign in required")
+                    return None
+                return f"guest:{name}"  # self-declared, so never presented as a verified identity
+            actor = actor_from_headers(self.headers, hosted)
+            if actor is None:
+                self.send_error(401, "reviewer identity header missing")
+            return actor
+
+        def _gate_user(self) -> str | None:
+            """The self-declared name of the signed-in visitor, or None."""
+            return gate.sessions.lookup(session_token(self.headers.get("Cookie")))
+
+        def _gate_refuses(self, path: str) -> bool:
+            """Passphrase gate: True (response already sent) when this request has no
+            valid session. The sign-in page stands in for the app at "/"."""
+            if gate is None or self._gate_user() is not None:
+                return False
+            if self.command == "GET" and path == "/":
+                self._send_login_page()
+            else:
+                self._send_json({"error": "sign in required"}, 401, {"Cache-Control": "no-store"})
+            return True
+
+        def _handle_login(self) -> None:
+            payload = self._read_json_body()
+            if payload is None:
+                return
+            key = client_key(self.headers, self.client_address[0], gate.client_ip_header)
+            wait = gate.limiter.retry_after(key)
+            if wait:
+                self._send_json(
+                    {"error": "too many attempts", "retry_after": wait}, 429,
+                    {"Retry-After": str(wait), "Cache-Control": "no-store"},
+                )
+                return
+            name = clean_identity(payload.get("name"), MAX_NAME_LENGTH)
+            if name is None:
+                self._send_json({"error": "a name is required"}, 400, {"Cache-Control": "no-store"})
+                return
+            if not gate.verifier.verify(payload.get("passphrase")):
+                gate.limiter.record_failure(key)
+                self._send_json({"error": "wrong passphrase"}, 401, {"Cache-Control": "no-store"})
+                return
+            gate.limiter.record_success(key)
+            token = gate.sessions.create(name)
+            self._send_json(
+                {"ok": True}, 200,
+                {"Set-Cookie": session_cookie(token, int(gate.sessions.ttl_seconds)), "Cache-Control": "no-store"},
+            )
+
+        def _handle_logout(self) -> None:
+            if self._read_json_body() is None:
+                return
+            gate.sessions.revoke(session_token(self.headers.get("Cookie")))
+            self._send_json({"ok": True}, 200, {"Set-Cookie": expired_session_cookie(), "Cache-Control": "no-store"})
 
         def do_GET(self) -> None:
             if not self._request_allowed():
                 return
             parsed = urlparse(self.path)
             query = parse_qs(parsed.query)
+            if self._route_disabled(parsed.path):
+                return
+            if self._gate_refuses(parsed.path):
+                return
             if parsed.path == "/":
                 self._serve_index()
             elif parsed.path == "/api/queue":
@@ -338,11 +448,16 @@ def make_handler(
             elif parsed.path == "/api/run/status":
                 self._send_json(run_manager.status())
             elif parsed.path == "/api/session":
-                self._send_json({
+                session = {
                     "objects": run_manager.session_objects(),
                     "run": run_manager.status(),
                     "input_root": input_root.name,
-                })
+                    "hosted": hosted is not None,
+                    "gated": gate is not None,
+                }
+                if gate is not None:
+                    session["user"] = self._gate_user()
+                self._send_json(session)
             elif parsed.path == "/api/history":
                 pair_key = query.get("pair_key", [None])[0]
                 history = read_decision_history(decisions_path, pair_key=pair_key)
@@ -369,11 +484,14 @@ def make_handler(
                 self.send_error(404)
 
         def _handle_browse(self, query: dict) -> None:
+            raw_path = query.get("path", [""])[0]
             try:
-                known_external = load_registry(registry_path)
-                listing = browse_any(
-                    input_root, query.get("path", [""])[0], run_manager.processed_names(), known_external,
-                )
+                if hosted is not None:
+                    listing = browse_within(input_root, raw_path, run_manager.processed_names())
+                else:
+                    listing = browse_any(
+                        input_root, raw_path, run_manager.processed_names(), load_registry(registry_path),
+                    )
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, 400)
                 return
@@ -400,8 +518,13 @@ def make_handler(
                 self._send_json({"error": "path is required"}, 400)
                 return
             try:
-                known_external = load_registry(registry_path)
-                report = inspect_absolute_folder(input_root, raw_path, run_manager.processed_names(), known_external)
+                if hosted is not None:
+                    name = relative_object_name(input_root, raw_path)
+                    report = inspect_folder(input_root, name, run_manager.processed_names())
+                else:
+                    report = inspect_absolute_folder(
+                        input_root, raw_path, run_manager.processed_names(), load_registry(registry_path),
+                    )
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, 400)
                 return
@@ -415,6 +538,13 @@ def make_handler(
             if not all(isinstance(v, list) and all(isinstance(x, str) for x in v) for v in (objects, rerun)):
                 self._send_json({"error": "objects and rerun must be lists of folder paths"}, 400)
                 return
+            if hosted is not None:
+                refusal = hosted_run_violation(input_root, run_manager.processed_names(), objects, rerun)
+                if refusal is not None:
+                    self._send_json({"error": refusal}, 400)
+                    return
+                # Normalise to root-relative names so nothing client-shaped reaches the run.
+                objects = [relative_object_name(input_root, raw) for raw in objects]
             try:
                 self._send_json(run_manager.start(objects, rerun))
             except InvalidSelectionError as exc:
@@ -454,6 +584,9 @@ def make_handler(
             return payload
 
         def _handle_review(self) -> None:
+            actor = self._write_actor()
+            if actor is None:
+                return
             payload = self._read_json_body()
             if payload is None:
                 return
@@ -472,7 +605,7 @@ def make_handler(
                 self.send_error(400, "use /api/reset to reset reviews")
                 return
             try:
-                record = save_review(decisions_path, item, decision, notes=notes)
+                record = save_review(decisions_path, item, decision, notes=notes, actor=actor)
             except ValueError as e:
                 self.send_error(400, str(e))
                 return
@@ -539,6 +672,9 @@ def make_handler(
             })
 
         def _handle_manual_anchor(self) -> None:
+            actor = self._write_actor()
+            if actor is None:
+                return
             parsed_request = self._read_anchor_request()
             if parsed_request is None:
                 return
@@ -551,7 +687,7 @@ def make_handler(
                 updated = apply_manual_anchor(
                     item=item, request=request, input_root=self._item_input_root(item), output_root=output_root,
                     decisions_path=decisions_path, run_id=_run_id("manual-anchor"),
-                    pipeline_version=config.pipeline_version, actor="human",
+                    pipeline_version=config.pipeline_version, actor=actor,
                     background_fill_value=config.background_fill_value,
                 )
             except (ValueError, OSError, OverflowError) as e:
@@ -632,6 +768,17 @@ def make_handler(
             if not self._request_allowed(check_origin=True):
                 return
             parsed = urlparse(self.path)
+            if self._route_disabled(parsed.path):
+                return
+            if gate is not None:
+                if parsed.path == "/api/login":
+                    self._handle_login()
+                    return
+                if parsed.path == "/api/logout":
+                    self._handle_logout()
+                    return
+                if self._gate_refuses(parsed.path):
+                    return
             if parsed.path == "/api/manual-anchor/preview":
                 # Read-only (no manifest/decision writes), so it does not
                 # need write_lock and must not queue behind a slow Reprocess.
@@ -671,13 +818,16 @@ def run_server(
     registration_config: RegistrationConfig | None = None,
     chain_config: ChainConfig | None = None,
     runner=run_sample,
+    hosted: HostedConfig | None = None,
 ) -> ThreadingHTTPServer:
+    if hosted is not None:
+        require_safe_bind(host, hosted)
     manager = RunManager(
         input_root, output_root, Path(decisions_path).parent / "backups",
         config, registration_config, chain_config, runner=runner,
     )
     handler_cls = make_handler(
-        output_root, input_root, decisions_path, config, registration_config, chain_config, run_manager=manager,
+        output_root, input_root, decisions_path, config, registration_config, chain_config, run_manager=manager, hosted=hosted,
     )
     server = ThreadingHTTPServer((host, port), handler_cls)
     server.run_manager = manager
@@ -1992,7 +2142,8 @@ def _splice_setup_flow(page: str) -> str:
         anchors["head"],
         SETUP_HTML + '<div id="screen-workspace" hidden>\n'
         '<div class="workspace-bar"><h1>MagniSynth Crop Review</h1>'
-        '<button class="s-btn" id="changeFolders" type="button">Change folders</button></div>\n'
+        '<button class="s-btn" id="changeFolders" type="button">Change folders</button>'
+        '<button class="s-btn" id="signOut" type="button">Sign out</button></div>\n'
         '<div class="tabs" id="objectTabs" role="tablist" aria-label="Objects"></div>',
     )
     page = page.replace(anchors["cards"], anchors["cards"] + "\n</div>")
@@ -2014,16 +2165,53 @@ if __name__ == "__main__":
              "deliberately outside it so review history survives an output_root rerun.",
     )
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--bind", default="127.0.0.1", metavar="ADDRESS",
+        help="Address to listen on. Anything but loopback is accepted only in passphrase mode "
+             "(container platforms forward to the machine's own interface).",
+    )
+    parser.add_argument(
+        "--hosted-host", action="append", default=[], metavar="HOSTNAME",
+        help="Hosted mode: public hostname an authenticating reverse proxy forwards to this app "
+             "(repeatable). Needs MAGNIPREP_PASSPHRASE in the environment or --actor-header.",
+    )
+    parser.add_argument(
+        "--client-ip-header", default=None, metavar="HEADER",
+        help="Passphrase mode: header your proxy sets to the real client address (e.g. X-Forwarded-For), "
+             "used to rate-limit wrong guesses per client. Without it all clients share one limit.",
+    )
+    parser.add_argument(
+        "--actor-header", default=None, metavar="HEADER",
+        help="Hosted mode: request header the proxy sets to the signed-in reviewer "
+             "(e.g. Cf-Access-Authenticated-User-Email). Every decision is attributed to it.",
+    )
     args = parser.parse_args()
+    # The passphrase comes from the environment, never an argument (visible in `ps`).
+    passphrase = os.environ.get(PASSPHRASE_ENV_VAR) if args.hosted_host else None
+    try:
+        hosted_config = build_hosted_config(args.hosted_host, args.actor_header, passphrase, args.client_ip_header)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     output_root_path = Path(args.output_root)
     decisions_path_arg = (
         Path(args.decisions_path) if args.decisions_path
         else output_root_path.parent / "reviews" / "review_decisions.jsonl"
     )
-    server = run_server(output_root_path, Path(args.input_root), decisions_path_arg, port=args.port)
-    print(f"MagniSynth review app running at http://127.0.0.1:{server.server_port}/  (Ctrl+C to stop)")
+    if hosted_config is None and args.bind not in LOOPBACK_BIND_HOSTS:
+        parser.error("the local app has no login: --bind other than loopback needs hosted mode")
+    try:
+        server = run_server(
+            output_root_path, Path(args.input_root), decisions_path_arg, host=args.bind, port=args.port,
+            hosted=hosted_config,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(f"MagniSynth review app running at http://{args.bind}:{server.server_port}/  (Ctrl+C to stop)")
     print(f"Review decisions: {decisions_path_arg}")
+    if hosted_config:
+        who = "passphrase sign-in" if hosted_config.gate else f"reviewer from header {hosted_config.actor_header!r}"
+        print(f"HOSTED mode: serving {sorted(hosted_config.allowed_hosts)}, {who}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
