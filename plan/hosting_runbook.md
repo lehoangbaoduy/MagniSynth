@@ -24,8 +24,17 @@ machine-hours or 7 days; `shared-cpu-1x` with 256 MB was about $2.19 per 30 days
 running, more for 512 MB **(unverified)**; volumes $0.15 per GB-month (4 GB is
 $0.60); outbound traffic $0.02 per GB in North America/Europe. With
 `auto_stop_machines` the machine only bills while it is running, the volume
-bills always. Expect roughly **$1-6 per month** for light demo use. Create a
-spending alert in the Fly dashboard.
+bills always. Expect roughly **$1-6 per month** for light demo use.
+
+**Cost control.** Fly's own docs and staff say there is no hard spending cap
+(a third-party article describes "Budgets" with email alerts but I could not
+confirm that against Fly's docs or dashboard; look for it under Billing, and
+do not rely on it). What does work: check
+https://fly.io/dashboard/personal/billing now and then; prepaid credits
+(Billing page, $25 minimum) are deducted first, and staff say apps are
+suspended when they run out while **volumes keep billing**; and
+`flyctl apps destroy <app>` stops all charges (after a backup, section 4).
+Stopped machines still pay for their root filesystem.
 
 ## 0. How access control works, and its limits
 
