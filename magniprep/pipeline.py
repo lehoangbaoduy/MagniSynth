@@ -39,6 +39,7 @@ from magniprep.chaining import (
 from magniprep.config import PipelineConfig
 from magniprep.cropper import crop_filename, write_crop, write_padded_crop
 from magniprep.discovery import Sample
+from magniprep.file_lock import output_write_lock
 from magniprep.geometry import CropBox, check_bounds, compute_crop_box
 from magniprep.imaging import load_grayscale
 from magniprep.manifest import (
@@ -363,69 +364,25 @@ def run_sample(
     including an `error` record for any image that fails to load, isolated
     to that single image rather than aborting the sample (plan §7's
     pair-level error handling)."""
-    input_root = Path(input_root)
-    images_by_level: dict[int, dict[str, np.ndarray]] = {}
-    records: list[ManifestRecord] = []
-
-    def _level_scoped_record(magnification: int, relative_path: str, status: str, reason: str) -> ManifestRecord:
-        # No single image's magnification is itself a "pair", so these
-        # follow the same low_mag==high_mag convention used elsewhere in
-        # this module for a single-image-scoped outcome; the write loop
-        # below fans each one out into every pair-dir touching that level.
-        return ManifestRecord(
-            sample=sample.name, low_mag=magnification, high_mag=magnification,
-            low_image=relative_path, high_image=relative_path,
-            pair_kind="adjacent", status=status, crop_box=None, scale=1.0, confidence=None,
-            confidence_threshold_used=None, registration_method=None, chain_hops=(),
-            chain_intermediate_images=(), reason=reason, output_crop_path=None,
-            run_id=run_id, pipeline_version=config.pipeline_version,
-        )
-
-    for level in sample.levels:
-        images_by_level[level.magnification] = {}
-        for discovered in level.images:
-            relative_to_sample = discovered.relative_path[len(sample.name) + 1 :]
-            try:
-                images_by_level[level.magnification][relative_to_sample] = load_grayscale(
-                    input_root / discovered.relative_path
-                )
-            except (FileNotFoundError, ValueError) as exc:
-                records.append(_level_scoped_record(
-                    level.magnification, discovered.relative_path, "error", str(exc)
-                ))
+    images_by_level, records = load_sample_images(sample, input_root, config, run_id)
 
     for excluded in sample.excluded:
         # FR9/§6: "!"-marked files are excluded from processing but still
         # recorded, as `excluded_input`, so the manifest accounts for
         # every discovered file, not just the ones that were registered.
-        records.append(_level_scoped_record(
-            excluded.magnification, excluded.relative_path, "excluded_input", excluded.reason
+        records.append(level_scoped_record(
+            sample.name, excluded.magnification, excluded.relative_path, "excluded_input", excluded.reason,
+            config, run_id,
         ))
 
     present_levels = sorted(mag for mag, imgs in images_by_level.items() if imgs)
     for i, low_mag in enumerate(present_levels):
         for high_mag in present_levels[i + 1 :]:
             for high_path, high_img in images_by_level[high_mag].items():
-                try:
-                    record = resolve_high_image(
-                        sample.name, low_mag, high_mag, high_path, high_img, images_by_level,
-                        Path(output_root), config, registration_config, chain_config, run_id,
-                    )
-                except Exception as exc:  # noqa: BLE001 - per plan §7, a malformed/mismatched
-                    # pair fails that pair, not the whole sample (NFR6); every OTHER already-
-                    # resolved pair in this sample must still reach the manifest on disk. Only
-                    # a genuinely sample-wide failure (e.g. no recognized levels at all) is
-                    # allowed to abort the whole sample, via run_batch's own isolation.
-                    record = ManifestRecord(
-                        sample=sample.name, low_mag=low_mag, high_mag=high_mag,
-                        low_image=None, high_image=f"{sample.name}/{high_path}",
-                        pair_kind="adjacent" if not intermediate_levels(low_mag, high_mag) else "skip_level_direct",
-                        status="error", crop_box=None, scale=low_mag / high_mag, confidence=None,
-                        confidence_threshold_used=None, registration_method=None, chain_hops=(),
-                        chain_intermediate_images=(), reason=f"{type(exc).__name__}: {exc}",
-                        output_crop_path=None, run_id=run_id, pipeline_version=config.pipeline_version,
-                    )
-                records.append(record)
+                records.append(resolve_or_error(
+                    sample.name, low_mag, high_mag, high_path, high_img, images_by_level,
+                    Path(output_root), config, registration_config, chain_config, run_id,
+                ))
 
     # Unit O: suggest-only neighbour-tile layout positions, one pass per pair kind.
     records = attach_sample_layout(records, sample.name, images_by_level, config.layout)
@@ -438,21 +395,97 @@ def run_sample(
     # that touches its magnification (deliberate duplication, not a bug:
     # each such dir genuinely was affected by that image).
     all_levels = sorted(images_by_level.keys())
-    for low_mag in all_levels:
-        for high_mag in all_levels:
-            if low_mag >= high_mag:
-                continue
-            pair_dir = pair_output_dir(output_root, sample.name, low_mag, high_mag)
-            pair_records = [
-                r for r in records
-                if (r.low_mag == low_mag and r.high_mag == high_mag)
-                or (r.low_mag == r.high_mag and r.low_mag in (low_mag, high_mag))
-            ]
-            if pair_records:
-                write_manifest_json(pair_records, pair_dir / "manifest.json")
-                write_manifest_csv(pair_records, pair_dir / "manifest_summary.csv")
+    # upload_features_PRD UP-NFR6: the review app, refresh_layout and sync_apply
+    # write these same manifests from other threads and processes.
+    with output_write_lock(output_root):
+        for low_mag in all_levels:
+            for high_mag in all_levels:
+                if low_mag >= high_mag:
+                    continue
+                pair_dir = pair_output_dir(output_root, sample.name, low_mag, high_mag)
+                pair_records = records_for_pair(records, low_mag, high_mag)
+                if pair_records:
+                    write_manifest_json(pair_records, pair_dir / "manifest.json")
+                    write_manifest_csv(pair_records, pair_dir / "manifest_summary.csv")
 
     return records
+
+
+def level_scoped_record(
+    sample_name: str, magnification: int, relative_path: str, status: str, reason: str,
+    config: PipelineConfig, run_id: str,
+) -> ManifestRecord:
+    """No single image's magnification is itself a "pair", so these follow
+    the low_mag==high_mag convention for a single-image-scoped outcome;
+    `records_for_pair` fans each one out into every pair-dir touching that level."""
+    return ManifestRecord(
+        sample=sample_name, low_mag=magnification, high_mag=magnification,
+        low_image=relative_path, high_image=relative_path,
+        pair_kind="adjacent", status=status, crop_box=None, scale=1.0, confidence=None,
+        confidence_threshold_used=None, registration_method=None, chain_hops=(),
+        chain_intermediate_images=(), reason=reason, output_crop_path=None,
+        run_id=run_id, pipeline_version=config.pipeline_version,
+    )
+
+
+def records_for_pair(records: list[ManifestRecord], low_mag: int, high_mag: int) -> list[ManifestRecord]:
+    """The records that belong in the `low_mag`x_to_`high_mag`x manifest."""
+    return [
+        r for r in records
+        if (r.low_mag == low_mag and r.high_mag == high_mag)
+        or (r.low_mag == r.high_mag and r.low_mag in (low_mag, high_mag))
+    ]
+
+
+def load_sample_images(
+    sample: Sample, input_root: Path, config: PipelineConfig, run_id: str,
+) -> tuple[dict[int, dict[str, np.ndarray]], list[ManifestRecord]]:
+    """Every image of every level, keyed by path relative to the sample, plus
+    an `error` record for each one that fails to load."""
+    input_root = Path(input_root)
+    images_by_level: dict[int, dict[str, np.ndarray]] = {}
+    errors: list[ManifestRecord] = []
+    for level in sample.levels:
+        images_by_level[level.magnification] = {}
+        for discovered in level.images:
+            relative_to_sample = discovered.relative_path[len(sample.name) + 1 :]
+            try:
+                images_by_level[level.magnification][relative_to_sample] = load_grayscale(
+                    input_root / discovered.relative_path
+                )
+            except (FileNotFoundError, ValueError) as exc:
+                # Data-root-relative, like every other manifest path: reasons are shown to hosted visitors.
+                reason = str(exc).replace(str(input_root / discovered.relative_path), discovered.relative_path)
+                errors.append(level_scoped_record(
+                    sample.name, level.magnification, discovered.relative_path, "error", reason, config, run_id,
+                ))
+    return images_by_level, errors
+
+
+def resolve_or_error(
+    sample_name: str, low_mag: int, high_mag: int, high_path: str, high_img: np.ndarray,
+    images_by_level: dict[int, dict[str, np.ndarray]], output_root: Path, config: PipelineConfig,
+    registration_config: RegistrationConfig, chain_config: ChainConfig, run_id: str,
+) -> ManifestRecord:
+    try:
+        return resolve_high_image(
+            sample_name, low_mag, high_mag, high_path, high_img, images_by_level,
+            output_root, config, registration_config, chain_config, run_id,
+        )
+    except Exception as exc:  # noqa: BLE001 - per plan §7, a malformed/mismatched
+        # pair fails that pair, not the whole sample (NFR6); every OTHER already-
+        # resolved pair in this sample must still reach the manifest on disk. Only
+        # a genuinely sample-wide failure (e.g. no recognized levels at all) is
+        # allowed to abort the whole sample, via run_batch's own isolation.
+        return ManifestRecord(
+            sample=sample_name, low_mag=low_mag, high_mag=high_mag,
+            low_image=None, high_image=f"{sample_name}/{high_path}",
+            pair_kind="adjacent" if not intermediate_levels(low_mag, high_mag) else "skip_level_direct",
+            status="error", crop_box=None, scale=low_mag / high_mag, confidence=None,
+            confidence_threshold_used=None, registration_method=None, chain_hops=(),
+            chain_intermediate_images=(), reason=f"{type(exc).__name__}: {exc}",
+            output_crop_path=None, run_id=run_id, pipeline_version=config.pipeline_version,
+        )
 
 
 def run_batch(

@@ -16,7 +16,7 @@ Legend: `[x]` done and verified · `[~]` partly done (what remains is noted) · 
 | 1 — Object model | UP-1 / MAGNI-DOM-009 | [x] **Done** (workflow run 3 completed) |
 | 2 — Viewing | UP-2 / MAGNI-DOM-010 | [x] **Done** (workflow run 4 completed) |
 | 3 — Create / upload / delete / exclude | UP-3 / MAGNI-DOM-011 | [x] **Done** (workflow run 5 completed) |
-| 4 — Incremental analysis | UP-4 / MAGNI-DOM-012 | [ ] Not started |
+| 4 — Incremental analysis | UP-4 / MAGNI-DOM-012 | [x] Done |
 | 5 — Round trip (pull / push / backup) | UP-5 / MAGNI-DOM-013 | [ ] Not started |
 | 6 — Hosted rollout | UP-6 | [ ] Not started — **needs stakeholder go-ahead** (outward-facing) |
 
@@ -29,8 +29,8 @@ Each unit goes through the harness-os pipeline: Constitution → Specification �
 ## Exit criteria (Definition of Done)
 
 The feature is complete when **all** of the following are checked:
-- [~] 1. Every PRD §11 acceptance item (1–16) passes. Items 1–5, 7, 8, 11, 12, 14 and 15 are done; 9 is partly done; 6, 10, 13 and 16 remain (phases 4–5).
-- [~] 2. Every PRD §10 edge-case row has a test or a recorded verification. 19 of 24 are done; the rest belong to phases 4–6.
+- [~] 1. Every PRD §11 acceptance item (1–16) passes. Items 1–8, 11, 12 and 14–16 are done; 9 is partly done; 10 and 13 remain (phase 5).
+- [~] 2. Every PRD §10 edge-case row has a test or a recorded verification. 20 of 24 are done; the rest belong to phases 5–6.
 - [ ] 3. Every PRD §2 goal is demonstrated end to end in a Playwright run on a scratch copy (local and hosted mode). Goal 3 (viewing) is shown locally so far.
 - [ ] 4. **UP-NFR1** is shown byte-for-byte: after the full flow (upload → incremental analysis → push), every pre-existing manifest record, crop, decision and Unit L label is unchanged, apart from appended records and refreshed layout fields.
 - [x] 5. The full suite passes (baseline 741 passed, 1 skipped; now **1135 passed, 1 skipped**); SAST (bandit) and SCA (pip-audit) show no unaddressed HIGH findings. *Re-check after every phase.*
@@ -42,7 +42,7 @@ The feature is complete when **all** of the following are checked:
 - [x] 3. Upload validation refusals (phase 3).
 - [x] 4. Locks (phases 1 + 3).
 - [x] 5. Trash & audit (phases 1 + 3).
-- [ ] 6. Incremental invariants (phase 4).
+- [x] 6. Incremental invariants (phase 4).
 - [x] 7. Free-space guard (phase 3).
 - [x] 8. Concurrency (phase 3).
 - [~] 9. Hosted create/upload: done locally in phase 3 (tests + Playwright); the live check is phase 6.
@@ -52,7 +52,7 @@ The feature is complete when **all** of the following are checked:
 - [ ] 13. Backup selection (phase 5).
 - [x] 14. Flow & timeouts (phases 2 + 3).
 - [x] 15. Publication notice (phase 3).
-- [ ] 16. Real-data check (phase 4).
+- [x] 16. Real-data check (phase 4).
 
 ### §10 edge cases (each is required)
 - [x] Two users create the same object name (3): concurrent create test → exactly one 201.
@@ -74,7 +74,7 @@ The feature is complete when **all** of the following are checked:
 - [ ] Pull while uploading (3 + 5): only fully renamed files are visible.
 - [x] HTML/script in names (1 + 2): the rules reject such names, and the object page and Browse use `textContent` only (page-script assertion + security review). The builder UI keeps this in phase 3.
 - [x] Excluded image already recorded (1): locked by its `excluded_input` reference (test).
-- [ ] Incremental twice, nothing new (4): no-op test.
+- [x] Incremental twice, nothing new (4): no-op test (no file changes; the CLI says "no new images" and exits 0).
 - [x] Upload connection stalls (3): per-read timeout plus an overall minimum-rate deadline: server-side read timeout → temp file discarded.
 - [x] Decode semaphore queue (2): 20 s wait → 503 + Retry-After, on every image route and the manual-anchor and reprocess actions (tests).
 - [ ] Restore after purge (5): documented in the runbook: use the raw-image backups.
@@ -145,10 +145,11 @@ Pure, file-system-level logic with no HTTP or UI.
 - [x] Code + security review; all HIGH/MEDIUM and the in-scope LOW findings fixed test-first (decision 142).
 
 ## Phase 4 — Incremental analysis (Unit UP-4, spec MAGNI-DOM-012)
-- [ ] 4.1 Incremental runner: `magniprep/incremental.py`, `tests/test_incremental.py`. UP-FR28–32, UP-NFR1, UP-NFR5.
-- [ ] 4.2 CLI: `magniprep/cli.py`, `tests/test_cli.py`. UP-FR33 `--sample`, `--incremental`.
-- [ ] 4.3 Local Run: `magniprep/run_manager.py`, `tests/test_run_manager.py`. UP-FR25 (`new_images` → incremental automatically).
-- [ ] Verify: §11 items 6 and 16 (real-data scratch check).
+- [x] 4.1 Incremental runner: `magniprep/incremental.py`, `tests/test_incremental.py`. UP-FR28–32, UP-NFR1, UP-NFR5. `pipeline.run_sample` now writes under the file lock (UP-NFR6).
+- [x] 4.2 CLI: `magniprep/cli.py`, `tests/test_cli.py`. UP-FR33 `--sample`, `--incremental`. The runbook warning about the bare CLI is phase 5 (5.4).
+- [x] 4.3 Local Run: `magniprep/run_manager.py`, `tests/test_run_manager.py`. UP-FR25 (`new_images` → incremental automatically); never on the hosted app.
+- [x] Verify: §11 items 6 and 16 (real-data scratch check).
+- [ ] UP-FR32 note on the object page next to the "new images" banner (the limitation text). Small UI item; carried into phase 5.
 
 ## Phase 5 — Round trip (Unit UP-5, spec MAGNI-DOM-013)
 - [ ] 5.1 Sync snapshot + apply: `magniprep/sync_apply.py`, `tests/test_sync_apply.py`. UP-FR35 step 4, UP-FR37.
@@ -357,6 +358,46 @@ Status: **Done** (2026-10-27; workflow run 5 completed; decisions 108 implement,
   - Local, continued: Mark excluded renames to `!10x_2.bmp` with Unmark offered → two-step Delete ("Click again to confirm") → the file lands in a timestamped trash entry; the change log has one attributed line per action; no temp files are left.
   - Hosted (passphrase): the guest sees the new hint and New object…; the guest's upload shows "uploaded by guest:Ana".
 
+### Unit UP-4 — Incremental analysis
+- **Harness:** spec `MAGNI-DOM-012`, workflow run 6, risk medium. RED observed (`magniprep.incremental` missing), then GREEN on the full suite. Implement decision id 149.
+- **Code:**
+  - `magniprep/incremental.py` (new): `run_sample_incremental`.
+    - Only unreferenced images are analysed: new images above the lowest level are paired with every lower level, with all images there (old and new) as candidates; new `!` images get `excluded_input`.
+    - Registration runs unlocked. Under `output_write_lock`, the references are re-read (nothing is ever duplicated), every merged manifest is computed, then all are written.
+    - Layout fields are refreshed for the object (UP-FR30); a pair folder is rewritten only if something changed.
+    - The debug log `output/<object>/debug_log_<run_id>.jsonl` holds only the new records.
+    - No results → `ValueError`; unreadable results → `ManifestUnreadableError`; nothing new → `[]` with no write.
+  - `pipeline.py`: `run_sample` split into `load_sample_images`, `level_scoped_record`, `resolve_or_error` and `records_for_pair` (same records, same order). Its manifest writes take the file lock. Load-error reasons now use data-root-relative paths.
+  - `manifest.py`: `write_manifest_json` is atomic (temp file + `os.replace`), for every writer.
+  - `cli.py`: `--sample` (repeatable; unknown name → exit 2), `--incremental` (needs `--sample`, exit 2 otherwise), `--run-id` validated (it becomes a file name), per-object isolation.
+  - `run_manager.py`: `new_images` objects run the incremental runner instead of being reused; an explicit Re-run still uses the full runner (with backup). `analyse_new_images=False` on the hosted app.
+- **Tests:** 29 new (incremental 15, CLI 8, RunManager 6) plus 1 hosted. Full suite **1164 passed, 1 skipped**.
+- **Code + security review** (parallel, then a code-reviewer re-check of the fixes: no blocking findings). Fixed test-first:
+
+  | Finding | Fix |
+  |---|---|
+  | HIGH (security): a guest could upload into an analysed object and then Run it, so the hosted machine analysed it (CPU/OOM) | Hosted `RunManager(analyse_new_images=False)`: such objects are only opened (UP-FR26); test via the hosted HTTP route |
+  | MEDIUM: a same-stem image would overwrite an existing crop (crop names use the stem) | The new image gets an `error` record asking to rename it; nothing is analysed or written for it |
+  | MEDIUM: absolute server paths in load-error reasons, shown to hosted visitors | Data-root-relative reasons |
+  | MEDIUM (code): non-atomic manifest writes; partial writes across pair folders | Atomic `write_manifest_json`; all merges computed before the first write |
+  | MEDIUM: an external object named like a data-root folder could take that folder's state | Registered external names are never incremental |
+  | MEDIUM/LOW: CLI isolation, `--run-id` traversal, `min()` on no levels, `OSError` in the state check | Fixed |
+
+  - Rejected: "a level with only excluded images is dropped" (discovery keeps such levels; a test proves the record lands and a second run is a no-op).
+  - Accepted, not fixed:
+    - incremental loads every image of the object, like `run_sample` (layout needs them; local only now);
+    - an image that failed to load stays locked with its `error` record (same as a full run; the owner fixes files by hand);
+    - a brand-new level *below* the existing lowest one is not analysed (documented here; needs a full re-run).
+- **Real data (scratch copies only; snapshot and live data untouched):**
+  - Honeybee + a copy of `20x-14.tif` as `20x-99.tif`, run with `--sample … --incremental`, took 3 min 47 s. The image showed as `new_images (1 new)`.
+    - Records in all three pair folders are identical apart from the layout fields; the 22 manual anchors were kept.
+    - No existing crop changed; only two new crops were added.
+    - The new records reproduce `20x-14`'s boxes, low image and method exactly.
+  - Hydrilla, rebuilt as "Hydrilla rebuilt" through the app's HTTP routes: create → 29 uploads → `awaiting_analysis`. Then the local Run (about 121 s) → `analysed`.
+    - Its 50 records match the original's count.
+    - All 38 records that are not manual anchors in the original match on crop box, status and low image.
+    - The other 12 were manual anchors there.
+
 ---
 
 ## Design decisions made during implementation
@@ -382,3 +423,7 @@ Status: **Done** (2026-10-27; workflow run 5 completed; decisions 108 implement,
     - a level present only as root files refuses uploads (fix the layout by hand);
     - hand-made level folders (e.g. `20x/`) are reused, otherwise `<L>x images/` is created.
 12. **No-overwrite renames:** placement and un-exclude both create the new name with a hard link, which fails if the name exists, and then remove the old name. Two concurrent uploads of the same name cannot overwrite each other; the loser gets 409.
+13. **Incremental "new" matches object state:** an image is analysed incrementally exactly when `object_status` counts it as new (unreferenced, above the lowest level), plus unreferenced `!` images, which get `excluded_input` so they become locked. A second run is therefore always a no-op.
+14. **Lock scope for analysis:** registration runs unlocked (it can take minutes, and the review app's writes must not wait for it); only the re-read, merge and write hold the file lock. `run_sample` also locks only its writes.
+15. **Hosted Run of a `new_images` object opens it (REUSED)** instead of refusing, matching UP-FR26 ("opens its existing results as today"); the hosted app never analyses.
+16. **Same-stem images are refused at analysis time** as well as at upload (phase 3), because hand-placed files bypass the upload check, and crop names are built from the stem alone.

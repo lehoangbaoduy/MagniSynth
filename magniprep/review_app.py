@@ -233,6 +233,7 @@ def make_handler(
     audit_path = decisions_path.parent / UPLOAD_LOG_NAME
     run_manager = run_manager or RunManager(
         input_root, output_root, decisions_path.parent / "backups", config, registration_config, chain_config,
+        analyse_new_images=hosted is None,
     )
     # Read from run_manager (its own single source of truth), not
     # independently recomputed here -- a caller passing in a run_manager
@@ -1064,7 +1065,7 @@ def run_server(
     space_guard = SpaceGuard(upload_config.storage_reserve_bytes, max_in_flight=upload_config.max_concurrent_uploads)
     manager = RunManager(
         input_root, output_root, Path(decisions_path).parent / "backups",
-        config, registration_config, chain_config, runner=runner,
+        config, registration_config, chain_config, runner=runner, analyse_new_images=hosted is None,
     )
     handler_cls = make_handler(
         output_root, input_root, decisions_path, config, registration_config, chain_config, run_manager=manager,
