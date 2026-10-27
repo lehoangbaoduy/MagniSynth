@@ -1,0 +1,384 @@
+# Object Folders, Image Upload and Raw-Image Viewing — Implementation Plan & Progress
+
+**This document is updated continuously as work proceeds.** It reflects current, accurate status.
+Spec: [upload_features_PRD.md](./upload_features_PRD.md). Process: [upload_features_master_prompt.md](./upload_features_master_prompt.md).
+Pipeline history (Units A–U) stays in [magnification_images_prep_progress.md](./magnification_images_prep_progress.md).
+
+---
+
+## Status at a glance
+
+Legend: `[x]` done and verified · `[~]` partly done (what remains is noted) · `[ ]` not started.
+
+| Phase (PRD §12) | Unit / spec | Status |
+|---|---|---|
+| 0 — Environment, data, baseline | — | [x] **Done** |
+| 1 — Object model | UP-1 / MAGNI-DOM-009 | [x] **Done** (workflow run 3 completed) |
+| 2 — Viewing | UP-2 / MAGNI-DOM-010 | [x] **Done** (workflow run 4 completed) |
+| 3 — Create / upload / delete / exclude | UP-3 / MAGNI-DOM-011 | [x] **Done** (workflow run 5 completed) |
+| 4 — Incremental analysis | UP-4 / MAGNI-DOM-012 | [ ] Not started |
+| 5 — Round trip (pull / push / backup) | UP-5 / MAGNI-DOM-013 | [ ] Not started |
+| 6 — Hosted rollout | UP-6 | [ ] Not started — **needs stakeholder go-ahead** (outward-facing) |
+
+Each unit goes through the harness-os pipeline: Constitution → Specification → Test Suite (RED observed by the gate) → Generate Code → Code Review (QA/QC plus security), then trace and record.
+
+**Open action for the stakeholder:** commit the staged hook-permission change (`.claude/hooks/*.sh` → mode 755). Until it is committed, a checkout or reset re-breaks the harness gate silently.
+
+---
+
+## Exit criteria (Definition of Done)
+
+The feature is complete when **all** of the following are checked:
+- [~] 1. Every PRD §11 acceptance item (1–16) passes. Items 1–5, 7, 8, 11, 12, 14 and 15 are done; 9 is partly done; 6, 10, 13 and 16 remain (phases 4–5).
+- [~] 2. Every PRD §10 edge-case row has a test or a recorded verification. 19 of 24 are done; the rest belong to phases 4–6.
+- [ ] 3. Every PRD §2 goal is demonstrated end to end in a Playwright run on a scratch copy (local and hosted mode). Goal 3 (viewing) is shown locally so far.
+- [ ] 4. **UP-NFR1** is shown byte-for-byte: after the full flow (upload → incremental analysis → push), every pre-existing manifest record, crop, decision and Unit L label is unchanged, apart from appended records and refreshed layout fields.
+- [x] 5. The full suite passes (baseline 741 passed, 1 skipped; now **1135 passed, 1 skipped**); SAST (bandit) and SCA (pip-audit) show no unaddressed HIGH findings. *Re-check after every phase.*
+- [ ] 6. Docs are updated: hosting runbook, setup-screen hosted hint, and a pointer in the main progress log.
+
+### §11 acceptance items
+- [x] 1. Viewing (phase 2): thumbnails, viewer, cache hit. Covered by tests and Playwright.
+- [x] 2. Create & upload layout (phase 3).
+- [x] 3. Upload validation refusals (phase 3).
+- [x] 4. Locks (phases 1 + 3).
+- [x] 5. Trash & audit (phases 1 + 3).
+- [ ] 6. Incremental invariants (phase 4).
+- [x] 7. Free-space guard (phase 3).
+- [x] 8. Concurrency (phase 3).
+- [~] 9. Hosted create/upload: done locally in phase 3 (tests + Playwright); the live check is phase 6.
+- [ ] 10. Sync snapshot (phase 5).
+- [x] 11. UI / Playwright (phases 2, 3).
+- [x] 12. Trash purge (phases 1 + 3).
+- [ ] 13. Backup selection (phase 5).
+- [x] 14. Flow & timeouts (phases 2 + 3).
+- [x] 15. Publication notice (phase 3).
+- [ ] 16. Real-data check (phase 4).
+
+### §10 edge cases (each is required)
+- [x] Two users create the same object name (3): concurrent create test → exactly one 201.
+- [x] Two users upload the same file name (3): concurrent upload test → one 409, temp file removed.
+- [x] Upload interrupted (3): short body → no visible file; the incoming sweep removes temp files older than 1 h.
+- [ ] Fly auto-stop mid-upload (3 / 6): handled as an interrupted upload; live check in phase 6.
+- [x] 16-bit / RGB / corrupt file (3): 415 tests.
+- [x] Decompression bomb (2 + 3): the header-only refusal exists and is tested for viewing (`read_dimensions`, 413 on display). Upload refusal is phase 3.
+- [x] Same stem, different extension (1 + 3): the rule `find_stem_collision` is done; the 409 at the API, and checking across all images of the level, are phase 3.
+- [x] Higher level only as root files (3): upload refused with an explanation.
+- [x] Upload while analysing (3): 409 while RunManager has the object queued or running.
+- [x] Delete/exclude a locked image (1 + 3): the rule is done; the 409 at the API (manifests byte-identical) is phase 3.
+- [x] Delete an object with results (1 + 3): 409.
+- [x] `output/<name>` exists without a data folder (1 + 3): create refused (`output_exists` is done).
+- [x] Guest deletes another guest's upload (3): allowed; audit line with the actor; item in trash.
+- [x] Disk nearly full (3): patched `disk_usage` → 507 before reading.
+- [x] Mixed resolution (3): a `mixed_resolution` structure error blocks Run.
+- [ ] Push while a guest edited (5): `sync_apply` refuses that object.
+- [ ] Pull while uploading (3 + 5): only fully renamed files are visible.
+- [x] HTML/script in names (1 + 2): the rules reject such names, and the object page and Browse use `textContent` only (page-script assertion + security review). The builder UI keeps this in phase 3.
+- [x] Excluded image already recorded (1): locked by its `excluded_input` reference (test).
+- [ ] Incremental twice, nothing new (4): no-op test.
+- [x] Upload connection stalls (3): per-read timeout plus an overall minimum-rate deadline: server-side read timeout → temp file discarded.
+- [x] Decode semaphore queue (2): 20 s wait → 503 + Retry-After, on every image route and the manual-anchor and reprocess actions (tests).
+- [ ] Restore after purge (5): documented in the runbook: use the raw-image backups.
+- [ ] Backup run interrupted (5): test that the marker does not advance.
+
+---
+
+## Phase 0 — Environment, data, baseline
+- [x] `uv` 0.13.6 installed to `~/.local/bin` (stakeholder-approved). `.venv/` is Python 3.12.16 (matches `deploy/Dockerfile`) with exact pins from `requirements-dev.txt`, plus `pip install -e .`. `~/.local/bin/pytest` links to `.venv/bin/pytest`, so a bare `pytest` is gate-observable.
+- [x] Data pulled read-only from Fly (`magnisynth-review`; machine started for the transfer; nothing written to the volume):
+  - raw images → repo `magnification images/` (gitignored): 86 files, 1,344,003,057 bytes, matching the volume's byte total exactly;
+  - `output/` + `reviews/` → `~/magnisynth-data/snapshot-2026-10-27/`.
+- [x] **That snapshot is a backup** (stakeholder decision). Its raw images are a real copy, not a link. It is read-only (`chmod -R a-w`), with `SHA256SUMS` over 243 files. Real-data checks copy from it into the session scratchpad and never use it directly.
+- [x] Baseline recorded: **741 passed, 1 skipped** (the skip is `test_export_dataset`'s optional Hugging Face `datasets` import).
+- [x] Harness gate repaired with the stakeholder: database baseline reconciled, daemon mount recreated, hooks made executable.
+  - [ ] Hook mode change **committed** (stakeholder).
+- Notes:
+  - The live decisions log on Fly has 243 lines vs 213 in the git-tracked `reviews/review_decisions.jsonl` (left untouched).
+  - There is an unexplained `/data/.image-cache/` on the Fly volume (2026-10-13; nothing in the code refers to it). Not touched; it won't collide with `/data/cache`.
+
+## Phase 1 — Object model (Unit UP-1, spec MAGNI-DOM-009)
+Pure, file-system-level logic with no HTTP or UI.
+- [x] 1.1 Config: `magniprep/upload_config.py`, `tests/test_upload_config.py`. UP-NFR7: every limit in one typed config.
+- [x] 1.2 Names: `magniprep/object_names.py`, `tests/test_object_names.py`. UP-FR7, 11, 12, 14; Windows-reserved names.
+- [x] 1.3 State & locks: `magniprep/object_state.py`, `tests/test_object_state.py`. §5.1 states, §5.2 lock rule (fail-safe), listing, UP-FR8.
+- [x] 1.4 Trash & purge: `magniprep/object_trash.py`, `tests/test_object_trash.py`. UP-FR23, 23a.
+- [x] 1.5 Audit log: `magniprep/upload_audit.py`, `tests/test_upload_audit.py`. UP-FR24.
+- [x] 1.6 Status CLI: `magniprep/object_status.py`, `tests/test_object_status.py`. UP-FR34.
+- [x] 1.7 Ignore files: `.gitignore`, `.dockerignore` (trash/, cache/, .sync/).
+- [x] Verify: 186 unit tests; real Honeybee/Hydrilla states on a scratch copy (both `analysed`, all images locked).
+- [x] Code + security review; all in-scope findings fixed test-first (decision 42).
+
+## Phase 2 — Viewing (Unit UP-2, spec MAGNI-DOM-010)
+- [x] 2.0 Dependency fix, **pulled forward from 3.0**: `requirements.txt` pillow 12.3.0 → 13.0.0 (38 CVEs); pip-audit clean.
+- [x] 2.0b Image header, **pulled forward from 3.2**: `magniprep/image_header.py`, `tests/test_image_header.py`. Header only; decompression-bomb refusal; parsers restricted to BMP/TIFF/JPEG/PNG.
+- [x] 2.1 Decode limiter: `magniprep/decode_limiter.py`, `tests/test_decode_limiter.py`.
+- [x] 2.2 Thumbnails: `magniprep/thumbnails.py`, `tests/test_thumbnails.py`. Cache, prune, pixel guard, write-failure tolerance.
+- [x] 2.3 Routes: `magniprep/object_routes.py`; `magniprep/review_app.py`; `tests/test_object_view.py`, `tests/test_object_view_endpoints.py`.
+  - `GET /api/object` and `GET /images/raw` (thumbnail or full only).
+  - The limiter wraps **every** decode, including the existing `/images/*` routes and the manual-anchor and reprocess actions.
+  - `--cache-root` / `--trash-root`, refused inside the data root.
+- [x] 2.4 Object page UI: `magniprep/review_ui_object.py`, `magniprep/review_ui_setup.py`. Open button, state tags, grid, badges, viewer, focus, placeholder on failure.
+- [x] Verify: Playwright on a scratch copy (local): object page, viewer, Esc focus, 360 px, browse tags.
+  - Hosted viewing is covered by HTTP tests (401 without a session; 200 with one). A hosted Playwright pass is folded into phase 3's hosted run.
+- [x] Code + security review; all MEDIUM and the in-scope LOW findings fixed test-first (decision 82).
+
+## Phase 3 — Create / upload / delete / exclude (Unit UP-3, spec MAGNI-DOM-011)
+- [x] ~~3.0 Dependency fix~~: done in 2.0.
+- [x] 3.1 File lock: `magniprep/file_lock.py`, `tests/test_file_lock.py`. UP-NFR6.
+- [x] ~~3.2 Image header~~: done in 2.0b.
+- [x] 3.3 Upload pipeline: `magniprep/uploads.py`, `tests/test_uploads.py`. UP-FR13–17, UP-NFR3/3a: stream to `incoming/`, sha256, validation, atomic place, in-flight space accounting, read timeout.
+- [x] 3.4 Object actions: `magniprep/object_actions.py`, `tests/test_object_actions.py`. UP-FR6, 8, 15, 18–22, 27. Also, from the UP-1 review:
+  - un-exclude: collision check and rename under the lock;
+  - refuse mutations while an analysis runs;
+  - same-stem check across all images of the level;
+  - case-insensitive create conflict;
+  - validate the guest name before logging;
+  - cap the audit log size.
+- [x] 3.5 Structure check: `magniprep/folder_browser.py`, `tests/test_folder_browser.py`. UP-FR16 `mixed_resolution`.
+- [x] 3.6 Routes & sweeps (sweeps live in `magniprep/maintenance.py`): `magniprep/object_routes.py`, `magniprep/review_app.py`, `magniprep/hosted.py`, `magniprep/run_manager.py`; `tests/test_object_mutation_endpoints.py`.
+  - POST routes (§8);
+  - the file lock on the existing write routes;
+  - purge + incoming sweep + thumbnail prune (startup + hourly);
+  - UP-FR26, UP-FR27.
+- [x] 3.7 Builder UI: `magniprep/review_ui_object.py`, `magniprep/review_ui_setup.py`. UP-FR6, 9, 10, 20 (two-step delete), 22, UP-FR41 notice.
+- [x] 3.8 Security tests: `tests/test_upload_fuzz.py` (Hypothesis; add to `requirements-dev.txt`), `tests/test_upload_dast.py`.
+- [x] Verify: §11 items 2–5, 7–9, 11, 14, 15 covered by tests; Playwright local + hosted; bandit and pip-audit clean.
+- [x] Code + security review; all HIGH/MEDIUM and the in-scope LOW findings fixed test-first (decision 142).
+
+## Phase 4 — Incremental analysis (Unit UP-4, spec MAGNI-DOM-012)
+- [ ] 4.1 Incremental runner: `magniprep/incremental.py`, `tests/test_incremental.py`. UP-FR28–32, UP-NFR1, UP-NFR5.
+- [ ] 4.2 CLI: `magniprep/cli.py`, `tests/test_cli.py`. UP-FR33 `--sample`, `--incremental`.
+- [ ] 4.3 Local Run: `magniprep/run_manager.py`, `tests/test_run_manager.py`. UP-FR25 (`new_images` → incremental automatically).
+- [ ] Verify: §11 items 6 and 16 (real-data scratch check).
+
+## Phase 5 — Round trip (Unit UP-5, spec MAGNI-DOM-013)
+- [ ] 5.1 Sync snapshot + apply: `magniprep/sync_apply.py`, `tests/test_sync_apply.py`. UP-FR35 step 4, UP-FR37.
+- [ ] 5.2 Backup selection: `magniprep/backup_select.py`, `tests/test_backup_select.py`. UP-FR40.
+- [ ] 5.3 Scripts: `plan/pull_uploads_fly.sh`, `plan/push_results_fly.sh`, `plan/backup_fly.sh`; `tests/test_sync_scripts.py` (stubbed `flyctl`). UP-FR35–40.
+- [ ] 5.4 Runbook: `plan/hosting_runbook.md`. §0–§5 updates, the CLI warning (UP-FR33), restore and purge procedures.
+- [ ] Verify: §11 items 10 and 13.
+
+## Phase 6 — Hosted rollout (Unit UP-6) — **requires stakeholder go-ahead**
+- [ ] 6.1 `deploy/Dockerfile` CMD flags (`--cache-root /data/cache --trash-root /data/trash`).
+- [ ] 6.2 `flyctl volumes extend` to 10 GB.
+- [ ] 6.3 Deploy, then smoke test from another network (runbook §2.5) plus an upload.
+- [ ] 6.4 Throttled 64 MB upload (§9.3).
+- [ ] 6.5 Memory load test (UP-NFR2); move to 1 GB only on an out-of-memory kill.
+- [ ] 6.6 First raw-image backup (UP-FR40).
+
+---
+
+## Progress log
+
+(Newest last. Each unit records spec/run ids, RED/GREEN, review findings and design decisions.)
+
+### Unit UP-1 — Object model
+Status: **Done** (2026-10-27; workflow run 3 completed).
+
+**Harness infrastructure, resolved with the stakeholder.** Three independent faults stopped the gate from observing test runs:
+1. **Recreated harness database.** It had no MagniSynth config baseline; the stakeholder ran `bash ~/projects/harness_os/bin/harness reconcile-config ~/projects/MagniSynth`. The wrapper itself had lost its execute bit.
+2. **Empty projects mount in `harness_gate_daemon`.** `/workspaces` was an empty tmpfs, because the bind mount failed at container start. Fixed by `docker compose up -d --force-recreate --no-deps harness_gate_daemon`, run by the stakeholder; the auto-mode classifier refused it for Claude as a shared resource.
+3. **Hook scripts not executable.** `.claude/hooks/*.sh` were committed as mode `100644`, so Claude Code could not run `enforce-gate.sh`; hook errors are non-blocking, so this failed silently. A `chmod +x` by Claude was reverted by the now-active `post-bash-revert.sh` (correct anti-tamper behaviour). The stakeholder ran `chmod +x` and staged the files. **The mode change is staged, not yet committed** — commit it.
+
+After those fixes the gate observed RED (6 collection errors) and advanced run 3 to *implement*.
+
+**Implementation:**
+- `magniprep/upload_config.py`, `object_names.py`, `object_state.py`, `object_trash.py`, `upload_audit.py`, `object_status.py`; `.gitignore` / `.dockerignore` gain `trash/`, `cache/`, `.sync/`.
+- Implemented directly rather than via the suggested `orch-add-feature` skill (decision id 14, rationale recorded).
+- **147 new tests pass; full suite 888 passed, 1 skipped** (baseline 741 + 147).
+
+**Real-data check (scratch copy of the backup's `output/`):** `object_status` reports both real objects `analysed`, with every image locked. Counts per level match the pipeline log exactly: Honeybee 1 × 5x, 11 + 4 excluded × 10x, 41 × 20x; Hydrilla 1 / 6 / 22.
+
+**Security tooling:**
+- bandit on the six new modules: no findings.
+- pip-audit on `requirements*.txt`: **38 known vulnerabilities, all in `pillow 12.3.0`, fixed in 13.0.0.** Pillow is not imported by `magniprep` today, but Phase 3 will use it to read headers of untrusted uploads (UP-FR13). So **upgrading the pin to `pillow>=13.0.0` is now step 3.0 of Phase 3**, with a scikit-image compatibility check.
+
+**Code review** (code-reviewer as the required gate, plus security-reviewer, run in parallel): **no CRITICAL or HIGH findings.** All MEDIUM/LOW findings in this unit's scope were fixed test-first: 39 regression tests, with RED observed by the gate before the fix.
+
+| Finding | Fix |
+|---|---|
+| Lock fail-safe gaps: an empty `[]` / `{}` / wrong-shaped manifest left images unlocked; `RecursionError` from a deeply nested file escaped | All of these now raise `ManifestUnreadableError`, which locks every image |
+| `output/<name>/` existing without manifests (analysis in progress or interrupted) left images unlocked | Every image is locked, and the problem is stated |
+| Object names not confined in `object_status` | `""`, `.`, `..`, absolute, NUL and symlink-out names → `ObjectNotFoundError`, via `folder_browser.confine`; hand-made names are not forced through the upload allow-list |
+| Unreferenced extra lowest-level images stayed "new" forever | Lowest-level images never count as new: they have nothing to pair with |
+| `object_status` CLI aborted on one bad folder (probe: a symlink out of the root) | Per-object isolation: an `error` row instead; folders resolving outside the root are skipped |
+| `quote()` never encodes `_`, so object `a__2` was logged as `a` on purge (confirmed by probe) | `_` encoded explicitly as `%5F` |
+| Same-second trash race; a folder move could nest inside an existing entry | Entry reserved atomically with `mkdir`; a folder replaces the empty reservation with one `rename`; a file frees it first (a racing `mkdir` makes the rename fail loudly) |
+| Purge: naive `now` and negative retention not checked; one failing entry aborted the run | Guards added; per-entry `OSError` is isolated and audit-logged as `failed: …` |
+| Torn last audit line glued onto the next entry; non-UTF-8 crashed the read | Append starts on a fresh line; read uses `errors="replace"` |
+| Windows device names (`CON`, `nul.bmp`, …) accepted | Rejected in both validators (data is pulled to Windows machines) |
+
+**Deferred to Phase 3 (routes), each now an explicit task there:**
+- un-exclude must check for a collision and rename atomically under the lock (otherwise it can overwrite a retake);
+- refuse mutations while an analysis runs;
+- check same-stem collisions across **all** images of the magnification, including a root-level file of that level, not just the target folder;
+- case-insensitive name conflict on create;
+- guest-name validation before it reaches the audit log;
+- audit-log size cap.
+
+**Final state:**
+- 186 unit tests; full suite **927 passed, 1 skipped** (observed by the gate); bandit clean; the real-data check still shows both objects `analysed`.
+- Module sizes are 62–197 lines.
+- Harness workflow run 3 **completed**: decisions 14 (implement), 42 (review), 43 (finalize); trace edges 1–3.
+- **Process slip, recorded honestly:** one test run was piped through `tail`. The gate recorded the pipe's exit code (0), closing the gate while 7 tests were failing. The next edit was correctly refused, and a bare re-run recorded the genuine RED. That trap is already documented in the main progress log; tests are always run bare now.
+
+- Constitution read (`get_constitution`, v1.0.0).
+- Spec `MAGNI-DOM-009` registered (id 4, domain). It includes the `ObjectLifecycle` state machine. Domain-spec transitions accept only `from`/`to`, so event names live in this doc and in the PRD.
+- Workflow `new-feature` run 3: spec → risk done (assessment id 3: **medium**, `gated-path`; required gates `spec, tests, review:code`).
+- `generate_tests` enumerated 20 lifecycle cases (7 valid, 13 invalid), all encoded in `tests/test_object_state.py::TestLifecycleTable`. Each valid transition is also produced by real file-system changes (`TestDerivedTransitions`).
+- Tests written:
+  - `tests/test_upload_config.py`
+  - `tests/test_object_names.py`
+  - `tests/test_object_state.py`
+  - `tests/test_object_trash.py`
+  - `tests/test_upload_audit.py`
+  - `tests/test_object_status.py`
+- Bare `pytest` runs (one per file set, then the whole suite) both failed as expected with `ModuleNotFoundError` for all six new modules.
+- **Blocker:** the gate recorded neither run, and `workflow_status` stays at `establish_red_phase`. Read-only inspection of the harness database (`harness_postgres`) shows it was recreated on 2026-10-27 15:46 UTC and is shared with another project:
+  - `test_runs` is empty, so no MagniSynth test run was recorded;
+  - `config_checksums` is empty, so nothing exists for gated writes to verify against (CONST-CORE-004).
+  - The project therefore needs a human `harness init` / `harness reconcile-config` against the new database, and possibly a session restart so `.claude/hooks/enforce-gate.sh` loads.
+  - No implementation code has been written, and no gate was bypassed.
+
+### Unit UP-2 — Viewing
+Status: **Done** (2026-10-27; workflow run 4 completed; decisions 56 implement, 82 review, 83 finalize; trace edges 4–7).
+
+- **Pipeline:** spec `MAGNI-DOM-010` (id 5, depends on `MAGNI-DOM-009`); workflow run 4. Risk assessment id 4: medium, `gated-path`.
+  - RED was observed twice. The first run happened before I polled the workflow into its tests stage, so the RED had to be repeated.
+  - Implement decision id 56.
+- **Step 2.0 (pulled forward from Phase 3):** Pillow pin 12.3.0 → **13.0.0**, because the new header reader uses Pillow. scikit-image 0.26 imports fine, and pip-audit reports **no known vulnerabilities**.
+- **New modules:**
+  - `magniprep/decode_limiter.py`: shared semaphore; `DecodeBusyError` carries a Retry-After value.
+  - `magniprep/image_header.py`: Pillow header only; decompression-bomb headers raise `ImageTooLargeError`.
+  - `magniprep/thumbnails.py`: cache under `<cache_root>/thumbs/`, keyed by sha256 of path, size, mtime and size limit; atomic writes; a cache hit needs no decode slot.
+  - `magniprep/object_routes.py`: `object_view`, `raw_image_path` (serves only paths the object itself lists), `annotate_browse_states`.
+  - `magniprep/review_ui_object.py`: the object page; `textContent` only.
+- **Edits:**
+  - `review_app.py`:
+    - `GET /api/object` and `GET /images/raw`;
+    - **the limiter now also wraps the existing `/images/crop|high|low` decodes**, answering 503 + `Retry-After` when busy;
+    - `/api/browse` entries carry `state` and `object_name`;
+    - `run_server` takes `upload_config`, `cache_root`, `trash_root` (defaults are siblings of `output/`) and refuses a side folder inside the data root; CLI flags `--cache-root` and `--trash-root`.
+  - `review_ui_setup.py`: `object` screen, Open button and state tag.
+  - `object_state.py`: `list_image_paths`.
+  - `upload_config.py`: `ensure_outside_data_root`.
+- **Tests:** 53 new; full suite **980 passed, 1 skipped**. bandit: one LOW false positive in pre-existing code (the env-var *name* `MAGNIPREP_PASSPHRASE`).
+- **Playwright** (local server on a scratch copy of the backup; real images linked read-only; screenshots in `.playwright-mcp/up2-*.png`):
+  - Browse shows an "analysed" state tag and Open button for both real objects.
+  - The Honeybee object page shows real thumbnails, 5120×3840 px, 18.8 MB each, and the overview/excluded/analysed badges. The 10x level lists 15 images (11 + 4 excluded, dimmed).
+  - Clicking a thumbnail opens the native 5120×3840 capture, with the level's 15 images as tabs.
+  - Esc closes the viewer and returns focus to the thumbnail.
+  - At 360 px there is no horizontal overflow (scroll width 345 = client width).
+  - Back returns to the setup screen.
+  - The only console error is a pre-existing favicon 404.
+- **UX wart noted:** Browse shows both "already analysed" (existing tag) and "analysed" (new state tag) for analysed objects.
+- **Code review** (code-reviewer + security-reviewer in parallel; the security reviewer ran live DAST probes on local and hosted servers): **no CRITICAL or HIGH findings.**
+  - Traversal probes never left the data root: encoded `..`, NUL, absolute paths, symlinked object/subfolder/file, cross-object paths, double encoding.
+  - Hosted routes answer 401 without a session and 403 for a foreign Host.
+  - Fixed test-first (17 regression tests, RED observed by the gate):
+
+  | Finding | Fix |
+  |---|---|
+  | MEDIUM: decode memory not bounded (the full array lived on through JPEG encode and socket write) | Encode inside the limiter slot; the array is freed before the write |
+  | MEDIUM: manual-anchor preview/apply and reprocess decoded outside the limiter | Wrapped; 503 + Retry-After when busy |
+  | MEDIUM: no pixel guard before decoding (an oversized file already on disk could allocate ~1 GB on the 512 MB machine) | `read_dimensions(max_upload_pixels)` before every live decode and thumbnail; 413 |
+  | LOW: arbitrary raw widths decoded uncached | Raw route serves the thumbnail (default) or `full=1` only, else 400 |
+  | LOW: thumbnail cache never pruned; a failed cache write gave 404 | `prune_thumbnails` (`thumbnail_retention_days` = 30, at startup; hourly sweep with phase 3); the image is still served |
+  | LOW: a symlink inside an object could serve another object's file (and the registry-parent concern) | Raw serving confined to the object's own folder |
+  | LOW: header reads not confined; browse state lookups uncapped | Confined; state only for the first 100 object entries (all remain openable) |
+  | Defence in depth | Pillow parsers restricted to BMP/TIFF/JPEG/PNG |
+  | UI | Label-in-name for Open; focus moves to the object heading; duplicate "already analysed" tag removed; one "new images awaiting analysis" wording; thumbnail retries once, then shows a placeholder |
+  | Found while fixing | A non-latin-1 character ("≤") in an HTTP reason phrase crashed the response; replaced with `<=` |
+
+  - Accepted, not fixed: duplicate folder scan in `object_view` (minor); the pre-existing absolute data-root path in hosted `/api/browse` (information only).
+  - Re-verified in Playwright on the real-data copy: deduplicated tags, label-in-name, focus on the heading, and all 29 Hydrilla thumbnails loaded on a cold cache (no placeholders). Full suite **997 passed, 1 skipped**.
+
+
+### Unit UP-3 — Create / upload / delete / exclude
+Status: **Done** (2026-10-27; workflow run 5 completed; decisions 108 implement, 142 review, 143 finalize; trace edges 8–10).
+
+- **Pipeline:** spec `MAGNI-DOM-011` (id 6; includes the `UploadLifecycle` state machine); workflow run 5. Risk id 5: medium, `gated-path`. A security review is still run, because guests write files. RED was observed after the tests stage was entered.
+- **New modules:**
+  - `file_lock.py`: `flock` on `<output_root>/.write.lock`, with a timeout.
+  - `uploads.py`:
+    - `check_length` (400/413, ASCII digits only);
+    - `SpaceGuard` (counts in-flight uploads; 507);
+    - `receive` (streamed into `cache/incoming/*.part` with sha256; short body → 400, stall → 408; the temp file is always removed);
+    - `validate_image` (header pixel check → 413, then `load_grayscale` in a decode slot → 415 with a plain message);
+    - `place` (`os.link`, so it never overwrites → 409);
+    - `sweep_incoming`.
+  - `object_actions.py`: `create_object`, `upload_image`, `delete_image`, `delete_object`, `set_excluded`, all behind `_preflight` (top-level object only; not busy; change log not full).
+  - `maintenance.py`: purge, incoming sweep and thumbnail prune, run at startup and every `maintenance_interval_seconds`; one failing sweep never kills the thread.
+- **Edits:**
+  - `folder_browser.py`: `mixed_resolution` error (header reads; excluded images ignored).
+  - `hosted.py`: UP-FR26 wording.
+  - `run_manager.py`: `is_busy`.
+  - `upload_config.py`: `upload_read_timeout_seconds` = 30, `audit_log_max_bytes` = 50 MiB, `maintenance_interval_seconds` = 3600.
+  - `review_app.py`:
+    - `POST /api/upload` (octet-stream, socket read timeout, never behind `write_lock`);
+    - `POST /api/object/{create,delete,delete-image,exclude}`;
+    - **the existing write routes now also take the cross-process file lock** (503 on timeout);
+    - `SpaceGuard` and the maintenance thread are started in `run_server`.
+  - `review_ui_object.py` / `review_ui_setup.py`:
+    - New object form and upload panel, both with the publication notice;
+    - sequential XHR uploads with progress, plus drag-and-drop;
+    - two-step Delete and Delete object;
+    - Mark/Unmark excluded, only on unlocked images;
+    - a `beforeunload` warning;
+    - the hosted hint rewritten.
+  - `requirements-dev.txt`: `hypothesis==6.170.12`.
+- **Deferred UP-1 review items, all done:**
+  - un-exclude checks for a collision and creates the new name without overwriting (hard link + unlink);
+  - mutations are refused while an analysis runs;
+  - same-stem check across all images of the level, root files included;
+  - case-insensitive create conflict;
+  - change-log size cap;
+  - the guest name was already validated by `passphrase_gate.clean_identity` before reaching the log.
+- **Tests:** 188 new or changed in this phase: file lock (cross-process), uploads, object actions, maintenance, HTTP endpoints, DAST probes, Hypothesis fuzzing, mixed resolution, config. Full suite **1117 passed, 1 skipped**.
+  - Two older expectations changed on purpose: the Phase 2 fixture now uses one resolution, and the hosted refusal wording now also mentions the owner's machine.
+- **Code + security review** (parallel; the security reviewer ran live DAST against hosted mode): code review verdict WARNING (1 HIGH, 4 MEDIUM, 6 LOW); security review 0 CRITICAL/HIGH, 3 MEDIUM, 3 LOW. Traversal, auth, CSRF, bombs, XSS and leaks were all clean. Fixed test-first:
+
+  | Finding | Fix |
+  |---|---|
+  | HIGH: an overview could be added to an analysed object | Refused once results exist (re-checked under the lock) |
+  | MEDIUM: `/api/run` was not atomic with the busy check | `run_manager.start` runs under the write lock |
+  | MEDIUM: slowloris | Overall minimum-rate deadline (16 KiB/s, ≥ 60 s; 408) plus a 60 s per-request socket timeout on every connection |
+  | MEDIUM: a guest could fill the change log, trash or disk | Hosted per-client-address `WriteBudget` (300 changes, 2 GiB per hour; 429 + Retry-After); max 4 concurrent uploads (503); trash cap 2 GiB (507) |
+  | MEDIUM: the maintenance thread was never stopped; the purge was unlocked | Stopped on `server.shutdown()`; the purge takes the write lock and skips a round if busy |
+  | LOW: a symlinked level folder could be written through | Never written through; containment re-checked |
+  | LOW: exclude was two steps | One atomic `os.rename` under the lock |
+  | LOW: a failed audit write left a placed file | The upload is rolled back |
+  | LOW: maintainability | `_locked` simplified; `INCOMING_DIR` is a single constant |
+
+  - Accepted, not fixed: `overview_mag` is not stored at create (the level is chosen at overview upload); free-text guest names (JSON-escaped, `guest:` prefix); content/extension mismatch (harmless); `review_app.py` growth (pre-existing debt).
+  - The CLI and `sync_apply` taking the file lock are scheduled in phases 4–5.
+  - New module `magniprep/rate_limit.py`; new config fields `upload_min_rate_bytes_per_second`, `max_concurrent_uploads`, `max_changes_per_hour`, `max_upload_bytes_per_hour`, `trash_max_bytes`. Full suite **1135 passed, 1 skipped**.
+- **Playwright** (scratch server on an *empty* scratch data root, so the real images are never touched; screenshot `.playwright-mcp/up3-builder.png`):
+  - Local: create "Test Wasp (left), v1" → overview upload stored as `5x.bmp` → the form switches itself to "images at 10x" → two 10x uploads succeed while a 16-bit PNG is refused with "only 8-bit images are accepted…" → state "Awaiting analysis".
+  - Local, continued: Mark excluded renames to `!10x_2.bmp` with Unmark offered → two-step Delete ("Click again to confirm") → the file lands in a timestamped trash entry; the change log has one attributed line per action; no temp files are left.
+  - Hosted (passphrase): the guest sees the new hint and New object…; the guest's upload shows "uploaded by guest:Ana".
+
+---
+
+## Design decisions made during implementation
+
+(Cumulative; one entry per detail the PRD left open.)
+
+1. **Module boundaries (all phases):** the PRD's suggested `object_store.py` is split into `object_names`, `object_state`, `object_trash` and `upload_audit`, each a single responsibility under ~250 lines (UP-NFR9, CONST-ARCH-003). HTTP glue lives in `object_routes.py` and UI in `review_ui_object.py`, so `review_app.py` (already 2,221 lines) only gains route wiring.
+2. **Retakes may reuse a clean name (UP-FR14 detail):**
+   - `find_stem_collision` ignores files whose name differs only by a leading `!`. Uploading `10x_3.bmp` next to a rejected `!10x_3.bmp` is allowed: that is exactly the retake convention, and the real Honeybee data has `10x_!1.bmp` beside `10x_1.bmp`.
+   - The two files cannot collide on crop names, because stems `!10x_3` and `10x_3` differ.
+   - The cost is that unmarking `!10x_3.bmp` is then refused while `10x_3.bmp` exists, as UP-FR22 requires.
+3. **Only a leading `!` is reversible:** `unexcluded_name` refuses mid-name marks such as `10x_!1.bmp`, which were made by hand, not by the app.
+4. **Unreadable results lock everything:** if any manifest of an object cannot be read, every image of that object is treated as locked, and the state is `analysed`, with the problem stated. This is the fail-safe direction for the lock rule.
+5. **Trash entry names** are `<UTC %Y%m%dT%H%M%SZ>__<object name, URL-quoted>`, with `__<n>` added when two entries land in the same second. Purging uses "older than" strictly (`age > retention`), touches only entries whose names parse, and unlinks symlinked entries without following them.
+6. **New-images counting:** "new" means any image with no manifest reference, excluded images included (PRD §5.1), **except images at the object's lowest level**, which have nothing lower to pair with and so can never be analysed (UP-1 review). The listing marks nothing new or locked before an object's first analysis.
+7. **Pillow upgrade pulled forward (UP-2, not UP-3):** the header reader is first used for viewing (UP-FR2 dimensions), so the CVE fix had to land before any Pillow call exists.
+8. **Raw image sizes:** `/images/raw` serves only the cached 320 px thumbnail (the default, or any `width ≤ 320`) or the full image (`full=1`). Other widths are refused with 400, because an arbitrary width would be an uncached full decode per request (UP-2 security review). Every live decode is preceded by a header pixel check (413 above `max_upload_pixels`). The cache key includes the long side, so a future size change cannot serve stale thumbnails.
+9. **Raw images are served only if listed:** `/images/raw` serves a path only when it is one of the object's own discovered images (`list_image_paths`, no manifest parsing per request); the client never chooses a file system path. Locally, objects chosen from outside the data root resolve through the existing registry (`sample_root`); in hosted mode only the data root is used.
+10. **Refusals are not logged.** Only successful changes (and purges) go to the change log; refusals are returned to the caller. Otherwise a guest could fill the capped log with failed attempts and block every change (PRD UP-FR24 mentions refusal reasons; this is the deliberate deviation).
+11. **Upload placement rules** (where the PRD left them open):
+    - the overview must be below every existing level;
+    - images must be above an existing overview;
+    - a level present only as root files refuses uploads (fix the layout by hand);
+    - hand-made level folders (e.g. `20x/`) are reused, otherwise `<L>x images/` is created.
+12. **No-overwrite renames:** placement and un-exclude both create the new name with a hard link, which fails if the name exists, and then remove the old name. Two concurrent uploads of the same name cannot overwrite each other; the loser gets 409.

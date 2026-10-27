@@ -178,6 +178,12 @@ class RunManager:
                 "objects": [{"name": o["name"], "state": o["state"], "error": o["error"]} for o in self._objects],
             }
 
+    def is_busy(self, name: str) -> bool:
+        """True while `name` is queued or running in the current analysis run
+        (upload_features_PRD UP-FR27: its files must not change under it)."""
+        with self._lock:
+            return any(o["name"] == name and o["state"] in (QUEUED, RUNNING) for o in self._objects)
+
     def session_objects(self) -> list[str]:
         """Objects of the latest run that have results, in the order they were chosen."""
         with self._lock:
