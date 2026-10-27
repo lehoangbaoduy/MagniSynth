@@ -37,7 +37,7 @@ def _row(output_root: Path, input_root: Path, name: str) -> dict | None:
     }
 
 
-def _rows(output_root: Path, input_root: Path) -> list[dict]:
+def object_rows(output_root: Path, input_root: Path) -> list[dict]:
     folders = sorted(p.name for p in input_root.iterdir() if p.is_dir() and not p.name.startswith("."))
     rows = (_row(output_root, input_root, name) for name in folders)
     return [row for row in rows if row is not None]
@@ -52,7 +52,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.input_root.is_dir():
         print(f"input root is not a folder: {args.input_root}", file=sys.stderr)
         return 2
-    rows = _rows(args.output_root, args.input_root)
+    rows = object_rows(args.output_root, args.input_root)
     if args.json:
         print(json.dumps(rows, indent=2))
         return 0

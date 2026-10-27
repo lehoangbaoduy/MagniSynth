@@ -52,6 +52,15 @@ Hosted mode (`magniprep/hosted.py`) makes the app safe to expose:
   already analysed*. It never starts the pipeline and never re-runs;
 - disables reset and reprocess (HTTP 403), which wipe or rewrite everyone's
   review state;
+- lets signed-in visitors **create objects and upload, delete or exclude
+  images** (upload_features_PRD): 8-bit images only, at most 64 MB and 50
+  megapixels each, never overwriting a file, never touching an image any result
+  refers to ("locked"), each change logged with its author in
+  `reviews/upload_log.jsonl`. Deleted items go to `/data/trash` and are purged
+  after 30 days. Per visitor address: at most 300 changes and 2 GB of uploads
+  per hour; at most 4 uploads at once; uploads stop while less than 1 GB is
+  free. Uploads are **never analysed on the hosted app**: they wait for you
+  (section 6), and the upload form says uploaded images may be published;
 - adds anti-framing and anti-sniffing response headers.
 
 **Passphrase mode** (`magniprep/passphrase_gate.py`): visitors see only a
@@ -84,9 +93,16 @@ paths relative to the directory the batch ran in:
 ```
 /data/
   output/                  # pipeline output (manifests + crops), about 450 MB
-  magnification images/    # raw captures, about 1.3 GB
-  reviews/                 # review_decisions.jsonl lives here
+  magnification images/    # raw captures, about 1.3 GB (+ uploads)
+  reviews/                 # review_decisions.jsonl and upload_log.jsonl live here
+  cache/                   # thumbnails and in-progress uploads (safe to delete)
+  trash/                   # deleted objects/images, purged after 30 days
 ```
+
+`cache/` and `trash/` must stay **outside** `magnification images/` (the app
+refuses to start otherwise); the image's start command passes them with
+`--cache-root /data/cache --trash-root /data/trash` (upload rollout, phase 6,
+which also extends the volume to 10 GB).
 
 `deploy/fly.toml` asks for a 4 GB volume, a `shared-cpu-1x` machine with 512 MB
 (one high-mag decode peaked near 100 MB in testing, so more RAM helps if
@@ -136,8 +152,17 @@ tar cf - --exclude='*Zone.Identifier' output "magnification images" reviews \
 ## 3. Updating
 
 - Code change: `flyctl deploy ...` again; the volume is untouched.
-- New pipeline results: run the pipeline locally (re-running is disabled on the
-  hosted app), then copy `output/` to the volume.
+- New pipeline results: analyse locally (the hosted app never runs the
+  pipeline) and push them with `plan/push_results_fly.sh` (section 6). Do not
+  copy `output/` over the volume by hand: that would replace visitors' manual
+  anchors.
+- **Careful with the batch CLI.** `python -m magniprep.cli "magnification images" output`
+  with no `--sample` re-runs **every** object and **rewrites** its manifests,
+  replacing manual anchors. To analyse only some objects use
+  `--sample "<object>"` (repeatable); add `--incremental` to only add an
+  object's new images to its existing results. Always run it from the repo
+  folder with the relative path `output`: crop paths are stored relative to
+  where the analysis ran, and the push refuses absolute ones.
 - Change or revoke the passphrase: `flyctl secrets set` (via the same hidden
   prompt) restarts the machine and signs everyone out.
 - Stop everything: `flyctl apps destroy <app>` removes the app **and its
@@ -147,8 +172,44 @@ tar cf - --exclude='*Zone.Identifier' output "magnification images" reviews \
 
 Both `reviews/` and `output/` change on the volume (decisions, and manual
 anchors that rewrite crops and manifests in place) and none of it is in git.
-Pull them to your machine regularly, and before exporting the dataset. Fly can
+**Raw images uploaded through the app exist only on the volume.** Run
+`plan/backup_fly.sh` regularly, and before exporting the dataset. Fly can
 also snapshot volumes **(unverified: check retention and cost)**.
+
+Each run writes `~/magnisynth-backups/<date-time>/` with all of `reviews/` and
+`output/`, plus `magnification images/<object>/` for **only** the objects
+changed through the app (created, uploaded to, image deleted, excluded or
+unexcluded) since the last complete backup, according to
+`reviews/upload_log.jsonl`. The first run takes every object the app ever
+changed. Hand-placed objects (e.g. Honeybee, Hydrilla) are never included:
+they are on your machine. Objects deleted to the trash are skipped and named.
+`~/magnisynth-backups/.last_raw_backup` records how far the backups reach; it
+only moves when every selected object was copied, so an interrupted run is
+simply redone next time. Don't delete it unless you want the next backup to
+take everything again.
+
+**Restoring an uploaded object.** Because each backup holds only what changed,
+use the object's **newest** copy across all dated folders. This lists the
+newest copy of every object:
+
+```bash
+ls -d ~/magnisynth-backups/*/"magnification images"/*/ | awk -F/ '{print $(NF-1) "\t" $0}' \
+  | sort -t$'\t' -k1,1 -k2,2r | awk -F'\t' '!seen[$1]++ {print $2}'
+```
+
+Copy that folder back with the same tar pipe as the first upload (section 2,
+step 4: auto-stop off, then `chown -R magni:magni`). Deleting old dated folders
+can lose the only copy of an object that has not changed since, so keep them,
+or first merge the newest copies into one folder.
+
+**Trash and purge.** A deleted image or object stays in `/data/trash/` for 30
+days (entries are named `<UTC time>__<object>`), then the app purges it and
+logs `purge_trash` by `system`. Within 30 days, restore it by moving it back
+over SSH (`mv /data/trash/<entry>/... "/data/magnification images/..."`, then
+`chown -R magni:magni`); after that, only the raw-image backups above have it.
+An object uploaded **and** deleted between two backups was never backed up: the
+backup names it with a WARNING, and its images exist only in the trash until
+the purge. Restore it from the trash within 30 days if it is needed.
 
 ## 5. Publishing the dataset
 
@@ -159,6 +220,10 @@ decisions log. Build the release folder with:
 python -m magniprep.export_dataset output "magnification images" \
   reviews/review_decisions.jsonl ./release --license <your-license-id> --repo-id <you>/magnisynth
 ```
+
+Uploaded objects are included automatically once analysed and reviewed (the
+exporter reads every manifest under `output/`); uploader names stay in
+`reviews/upload_log.jsonl` and are never exported.
 
 It joins manifests with the latest decision per pair, copies only the needed
 images and crops (never `!`-excluded captures or Windows `Zone.Identifier`
@@ -201,6 +266,44 @@ after deletion.
 For a citable DOI, also deposit on Zenodo: 50 GB per record by default (extra
 quota can be requested), but a hard limit of **100 files per record**, so zip
 `raw/` and `crops/` first (this release has 225 files).
+
+## 6. Uploaded objects: analyse locally and push back
+
+The hosted app only shows uploaded objects as **awaiting analysis** (or
+**new images** for an analysed object that got more images). To analyse them:
+
+1. `plan/pull_uploads_fly.sh` - copies each such object's raw images into your
+   `magnification images/` (only new or changed files; nothing local is
+   deleted) and, for "new images" objects, the volume's current results into
+   `output/` (your previous local copy is kept in `.sync/replaced/`). It records
+   a snapshot of the volume's manifests in `.sync/snapshots/` and writes nothing
+   on the volume.
+2. Analyse: Run in the local app (an object with new images is analysed
+   incrementally, keeping its anchors), or
+   `python -m magniprep.cli "magnification images" output --sample "<object>" [--incremental]`.
+   Review locally if you like; decisions stay in your local `reviews/`.
+3. `plan/push_results_fly.sh` - sends only `output/<object>/` of pulled and
+   analysed objects, never `reviews/`. On the machine each object is applied
+   only if its manifests still match the snapshot; if a visitor changed its
+   results in the meantime (e.g. a manual anchor), it is **refused** and left
+   as it is: pull it again, re-run, push. Objects not analysed yet are skipped.
+   Files are handed to the `magni` user. Every transfer ends with a
+   completeness marker, so a cut connection never replaces anything; a push
+   whose answer was lost is reported "already up to date" when retried.
+   The machine stages pushes in `/data/.sync-apply/` (beside `output/`); if a
+   push is ever interrupted mid-swap, the next push of that object puts the
+   previous results back first.
+
+Both scripts print what was pulled, pushed, refused or failed, and exit
+non-zero if anything needs attention. Re-running is always safe.
+
+**Auto-stop during transfers.** SSH does not count as traffic, so Fly can stop
+the machine mid-transfer (section 2, step 4). The scripts send an HTTPS request
+to `https://<app>.fly.dev/` first (which also starts a stopped machine) and
+then every 20 seconds until they finish, which keeps it running; set
+`KEEPALIVE=0` to turn that off. For very large transfers, the section 2
+`auto_stop_machines = "off"` deploy remains the fallback. Other settings
+(flyctl path, local folders, Python) are listed in `plan/fly_sync_common.sh`.
 
 ## Published
 

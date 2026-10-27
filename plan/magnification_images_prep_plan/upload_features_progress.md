@@ -17,7 +17,7 @@ Legend: `[x]` done and verified · `[~]` partly done (what remains is noted) · 
 | 2 — Viewing | UP-2 / MAGNI-DOM-010 | [x] **Done** (workflow run 4 completed) |
 | 3 — Create / upload / delete / exclude | UP-3 / MAGNI-DOM-011 | [x] **Done** (workflow run 5 completed) |
 | 4 — Incremental analysis | UP-4 / MAGNI-DOM-012 | [x] Done |
-| 5 — Round trip (pull / push / backup) | UP-5 / MAGNI-DOM-013 | [ ] Not started |
+| 5 — Round trip (pull / push / backup) | UP-5 / MAGNI-DOM-013 | [x] Done |
 | 6 — Hosted rollout | UP-6 | [ ] Not started — **needs stakeholder go-ahead** (outward-facing) |
 
 Each unit goes through the harness-os pipeline: Constitution → Specification → Test Suite (RED observed by the gate) → Generate Code → Code Review (QA/QC plus security), then trace and record.
@@ -29,8 +29,8 @@ Each unit goes through the harness-os pipeline: Constitution → Specification �
 ## Exit criteria (Definition of Done)
 
 The feature is complete when **all** of the following are checked:
-- [~] 1. Every PRD §11 acceptance item (1–16) passes. Items 1–8, 11, 12 and 14–16 are done; 9 is partly done; 10 and 13 remain (phase 5).
-- [~] 2. Every PRD §10 edge-case row has a test or a recorded verification. 20 of 24 are done; the rest belong to phases 5–6.
+- [~] 1. Every PRD §11 acceptance item (1–16) passes. All are done except 9, which is partly done (its live hosted check is phase 6).
+- [~] 2. Every PRD §10 edge-case row has a test or a recorded verification. 23 of 24 are done; Fly auto-stop mid-upload is checked live in phase 6.
 - [ ] 3. Every PRD §2 goal is demonstrated end to end in a Playwright run on a scratch copy (local and hosted mode). Goal 3 (viewing) is shown locally so far.
 - [ ] 4. **UP-NFR1** is shown byte-for-byte: after the full flow (upload → incremental analysis → push), every pre-existing manifest record, crop, decision and Unit L label is unchanged, apart from appended records and refreshed layout fields.
 - [x] 5. The full suite passes (baseline 741 passed, 1 skipped; now **1135 passed, 1 skipped**); SAST (bandit) and SCA (pip-audit) show no unaddressed HIGH findings. *Re-check after every phase.*
@@ -46,10 +46,10 @@ The feature is complete when **all** of the following are checked:
 - [x] 7. Free-space guard (phase 3).
 - [x] 8. Concurrency (phase 3).
 - [~] 9. Hosted create/upload: done locally in phase 3 (tests + Playwright); the live check is phase 6.
-- [ ] 10. Sync snapshot (phase 5).
+- [x] 10. Sync snapshot (phase 5).
 - [x] 11. UI / Playwright (phases 2, 3).
 - [x] 12. Trash purge (phases 1 + 3).
-- [ ] 13. Backup selection (phase 5).
+- [x] 13. Backup selection (phase 5).
 - [x] 14. Flow & timeouts (phases 2 + 3).
 - [x] 15. Publication notice (phase 3).
 - [x] 16. Real-data check (phase 4).
@@ -70,15 +70,15 @@ The feature is complete when **all** of the following are checked:
 - [x] Guest deletes another guest's upload (3): allowed; audit line with the actor; item in trash.
 - [x] Disk nearly full (3): patched `disk_usage` → 507 before reading.
 - [x] Mixed resolution (3): a `mixed_resolution` structure error blocks Run.
-- [ ] Push while a guest edited (5): `sync_apply` refuses that object.
-- [ ] Pull while uploading (3 + 5): only fully renamed files are visible.
+- [x] Push while a guest edited (5): `sync_apply` refuses that object (unit + script tests; volume unchanged, snapshot kept).
+- [x] Pull while uploading (3 + 5): only fully renamed files are visible (in-progress uploads live in `cache/incoming`, outside the object folder that is packed).
 - [x] HTML/script in names (1 + 2): the rules reject such names, and the object page and Browse use `textContent` only (page-script assertion + security review). The builder UI keeps this in phase 3.
 - [x] Excluded image already recorded (1): locked by its `excluded_input` reference (test).
 - [x] Incremental twice, nothing new (4): no-op test (no file changes; the CLI says "no new images" and exits 0).
 - [x] Upload connection stalls (3): per-read timeout plus an overall minimum-rate deadline: server-side read timeout → temp file discarded.
 - [x] Decode semaphore queue (2): 20 s wait → 503 + Retry-After, on every image route and the manual-anchor and reprocess actions (tests).
-- [ ] Restore after purge (5): documented in the runbook: use the raw-image backups.
-- [ ] Backup run interrupted (5): test that the marker does not advance.
+- [x] Restore after purge (5): documented in the runbook (§4): trash within 30 days, otherwise the newest backup copy (one-line listing, tested).
+- [x] Backup run interrupted (5): test that the marker does not advance (failed raw copy, failed `reviews/` transfer).
 
 ---
 
@@ -149,14 +149,15 @@ Pure, file-system-level logic with no HTTP or UI.
 - [x] 4.2 CLI: `magniprep/cli.py`, `tests/test_cli.py`. UP-FR33 `--sample`, `--incremental`. The runbook warning about the bare CLI is phase 5 (5.4).
 - [x] 4.3 Local Run: `magniprep/run_manager.py`, `tests/test_run_manager.py`. UP-FR25 (`new_images` → incremental automatically); never on the hosted app.
 - [x] Verify: §11 items 6 and 16 (real-data scratch check).
-- [ ] UP-FR32 note on the object page next to the "new images" banner (the limitation text). Small UI item; carried into phase 5.
+- [x] UP-FR32 note on the object page next to the "new images" banner: already present since phase 3 ("Images that were already analysed are not re-checked against the new ones.").
 
 ## Phase 5 — Round trip (Unit UP-5, spec MAGNI-DOM-013)
-- [ ] 5.1 Sync snapshot + apply: `magniprep/sync_apply.py`, `tests/test_sync_apply.py`. UP-FR35 step 4, UP-FR37.
-- [ ] 5.2 Backup selection: `magniprep/backup_select.py`, `tests/test_backup_select.py`. UP-FR40.
-- [ ] 5.3 Scripts: `plan/pull_uploads_fly.sh`, `plan/push_results_fly.sh`, `plan/backup_fly.sh`; `tests/test_sync_scripts.py` (stubbed `flyctl`). UP-FR35–40.
-- [ ] 5.4 Runbook: `plan/hosting_runbook.md`. §0–§5 updates, the CLI warning (UP-FR33), restore and purge procedures.
-- [ ] Verify: §11 items 10 and 13.
+- [x] 5.1 Sync snapshot + apply: `magniprep/sync_apply.py`, `tests/test_sync_apply.py`. UP-FR35 step 4, UP-FR37.
+- [x] 5.2 Backup selection: `magniprep/backup_select.py`, `tests/test_backup_select.py`. UP-FR40.
+- [x] 5.3 Scripts: `plan/pull_uploads_fly.sh`, `plan/push_results_fly.sh`, `plan/backup_fly.sh` (+ shared `plan/fly_sync_common.sh`); `tests/test_sync_scripts.py` (stubbed `flyctl`). UP-FR35–40.
+- [x] 5.4 Runbook: `plan/hosting_runbook.md`. §0, §1, §3 (CLI warning, UP-FR33), §4 (raw backups, restore, purge), §5 (publication), new §6 (round trip, auto-stop keepalive).
+- [x] Verify: §11 items 10 and 13.
+- [ ] Live run against Fly: needs the phase 6 deploy first (the volume's image does not contain `sync_apply` yet) and the stakeholder's go-ahead.
 
 ## Phase 6 — Hosted rollout (Unit UP-6) — **requires stakeholder go-ahead**
 - [ ] 6.1 `deploy/Dockerfile` CMD flags (`--cache-root /data/cache --trash-root /data/trash`).
@@ -398,6 +399,44 @@ Status: **Done** (2026-10-27; workflow run 5 completed; decisions 108 implement,
     - All 38 records that are not manual anchors in the original match on crop box, status and low image.
     - The other 12 were manual anchors there.
 
+### Unit UP-5 — Owner round trip
+- **Harness:** spec `MAGNI-DOM-013`, workflow run 7, risk medium. RED observed (modules missing), then GREEN on the full suite. Implement decision id 157.
+- **Code:**
+  - `magniprep/sync_apply.py` (new):
+    - **Transfer:** `pack`/`unpack` stream tar files. Only folders and regular files travel (opened with `O_NOFOLLOW`; hard links are sent as content). Each object ends with a `.sync-complete` marker holding its file count and size. `unpack` refuses traversal, links, devices, other objects, a missing or mismatched marker, more than 200,000 entries, and anything that would leave less than 1 GiB free.
+    - **Snapshots:** `.sync/snapshots/<quoted name>.json`.
+    - **Pull:** `pull_raw` merges without deleting, and a replaced local file goes to `.sync/replaced/`. `pull_output` replaces local results (the old copy goes to `.sync/replaced/`) and records the snapshot of the volume's manifests.
+    - **Apply:** `apply_object` checks the results, including crop paths (`output/<object>/…`, never absolute). Under the file lock it restores any results an interrupted apply set aside, answers "already up to date" for a retry, compares against the snapshot (refusing on any difference), then hands the files to the output folder's owner and swaps by rename. Working folder: `<data>/.sync-apply/`.
+    - **CLI:** volume-side commands (`status`, `pack-raw`, `pack-output`, `pack-part`, `apply`) and local commands; object names travel as base64.
+  - `magniprep/backup_select.py` (new): objects with `ok` mutations after the marker. An object whose latest action is `delete_object` is listed as deleted. The marker is the newest log time, compared as a datetime; entries more than a day in the future are ignored.
+  - `plan/fly_sync_common.sh` (settings, `remote`, keepalive), `plan/pull_uploads_fly.sh`, `plan/push_results_fly.sh`, `plan/backup_fly.sh`.
+    - The backup's `reviews/` and `output/` now go through the checked transfer.
+    - Raw folders are selected from the change log; the marker moves only after every copy.
+  - `object_status.py`: `_rows` → `object_rows` (public, reused by `status`).
+  - Runbook §0, §1, §3, §4, §5 and new §6.
+- **Tests:** 82 new (sync_apply 55, backup_select 13, scripts 14, through a stub `flyctl` that runs each `-C` command with `sh -c` on a scratch volume). Full suite **1246 passed, 1 skipped**.
+- **Code + security review** (parallel; both found the same HIGH independently), then a code-reviewer re-check of the fixes: no blocking findings. Fixed test-first:
+
+  | Finding | Fix |
+  |---|---|
+  | HIGH: a tar stream cut at a member boundary passed as complete (tar treats it as a normal end), so a crashed push could replace good volume results with partial ones | Per-object end marker with count + size; tests for unpack, apply and pull |
+  | HIGH (security): a pull accepted folders of objects it did not ask for | `--name-b64` on every unpack; only that object is allowed |
+  | MEDIUM: a crash between apply's renames left no results; staging inside `output/` looked like objects | `.sync-apply/` beside `output/`; `_recover` puts set-aside results back first |
+  | MEDIUM: a push applied but not acknowledged was refused on retry | "Already up to date" → applied |
+  | MEDIUM: merge replaced a differing local raw file without a copy | Kept under `.sync/replaced/<time>/raw/` |
+  | MEDIUM: no size or disk limits on transfers | 1 GiB free-space reserve, entry cap, stale staging swept after a day |
+  | MEDIUM: the backup's `reviews/` transfer result was unchecked | Checked, like `output/` |
+  | LOW: hard links; symlink race in pack; a forged future time; banner before the status JSON; keepalive's leftover `sleep`; raw `tar xf` of volume content in backup | `O_NOFOLLOW` + regular members; 1-day future cutoff; `MAGNI-STATUS` sentinel; trap kills the sleep; checked transfer |
+
+  - Rejected: `>=` for the marker (it would re-copy the newest object every run; timestamps have microseconds).
+  - Accepted (documented, with a WARNING in the backup): an object uploaded and deleted between two backups exists only in the trash until it is purged; backing up the whole trash (up to 2 GiB) each run was judged too heavy.
+- **Real-data dry run** (scratch copies only; stub `flyctl`, since the volume image lacks `sync_apply` until phase 6):
+  - Setup: a "volume" made from the snapshot's Honeybee raw images and results, plus a copy of `20x-14.tif` as `20x-98.tif`.
+  - Pull: 3.4 s; the object was detected as `new_images` and its snapshot recorded.
+  - Local incremental analysis: 1 min 34 s, 2 new records.
+  - Push: 0.9 s, applied.
+  - Result: the volume's `output/` is identical to the local one, and the volume's raw images and `reviews/` are byte-for-byte unchanged.
+
 ---
 
 ## Design decisions made during implementation
@@ -427,3 +466,7 @@ Status: **Done** (2026-10-27; workflow run 5 completed; decisions 108 implement,
 14. **Lock scope for analysis:** registration runs unlocked (it can take minutes, and the review app's writes must not wait for it); only the re-read, merge and write hold the file lock. `run_sample` also locks only its writes.
 15. **Hosted Run of a `new_images` object opens it (REUSED)** instead of refusing, matching UP-FR26 ("opens its existing results as today"); the hosted app never analyses.
 16. **Same-stem images are refused at analysis time** as well as at upload (phase 3), because hand-placed files bypass the upload check, and crop names are built from the stem alone.
+17. **Remote commands carry names as base64.** `flyctl ssh console -C` splits words but is not a shell, and object names contain spaces, commas and parentheses. Every remote command is plain words; the only free-form inputs (names, snapshots) are base64.
+18. **Completeness is checked by the receiver, not the exit codes.** `flyctl`'s propagation of remote exit codes is not relied on: the push parses a `RESULT …` line, and every transfer must end with its object's end marker.
+19. **Keepalive instead of redeploying for every sync.** An HTTPS request every 20 s keeps an auto-stopping machine up during SSH transfers. The runbook's `auto_stop_machines = "off"` deploy remains the fallback for very large transfers.
+20. **Push replaces the object's whole `output/<object>/`,** not single files. Under the snapshot check the volume's copy is exactly what was pulled, so the local folder is a superset (pulled results plus appended analysis).
