@@ -18,7 +18,7 @@ Legend: `[x]` done and verified · `[~]` partly done (what remains is noted) · 
 | 3 — Create / upload / delete / exclude | UP-3 / MAGNI-DOM-011 | [x] **Done** (workflow run 5 completed) |
 | 4 — Incremental analysis | UP-4 / MAGNI-DOM-012 | [x] Done |
 | 5 — Round trip (pull / push / backup) | UP-5 / MAGNI-DOM-013 | [x] Done |
-| 6 — Hosted rollout | UP-6 | [~] In progress — go-ahead given 2026-10-27; volume extended, deploy awaits the stakeholder |
+| 6 — Hosted rollout | UP-6 | [x] Done — deployed 2026-10-28 (release v5), live checks passed |
 
 Each unit goes through the harness-os pipeline: Constitution → Specification → Test Suite (RED observed by the gate) → Generate Code → Code Review (QA/QC plus security), then trace and record.
 
@@ -29,12 +29,12 @@ Each unit goes through the harness-os pipeline: Constitution → Specification �
 ## Exit criteria (Definition of Done)
 
 The feature is complete when **all** of the following are checked:
-- [~] 1. Every PRD §11 acceptance item (1–16) passes. All are done except 9, which is partly done (its live hosted check is phase 6).
-- [~] 2. Every PRD §10 edge-case row has a test or a recorded verification. 23 of 24 are done; Fly auto-stop mid-upload is checked live in phase 6.
-- [ ] 3. Every PRD §2 goal is demonstrated end to end in a Playwright run on a scratch copy (local and hosted mode). Goal 3 (viewing) is shown locally so far.
-- [ ] 4. **UP-NFR1** is shown byte-for-byte: after the full flow (upload → incremental analysis → push), every pre-existing manifest record, crop, decision and Unit L label is unchanged, apart from appended records and refreshed layout fields.
-- [x] 5. The full suite passes (baseline 741 passed, 1 skipped; now **1135 passed, 1 skipped**); SAST (bandit) and SCA (pip-audit) show no unaddressed HIGH findings. *Re-check after every phase.*
-- [ ] 6. Docs are updated: hosting runbook, setup-screen hosted hint, and a pointer in the main progress log.
+- [x] 1. Every PRD §11 acceptance item (1–16) passes (item 9 checked live on 2026-10-28).
+- [x] 2. Every PRD §10 edge-case row has a test or a recorded verification (all 24; auto-stop during an upload checked live).
+- [~] 3. Every PRD §2 goal is demonstrated end to end in a Playwright run on a scratch copy (local and hosted mode). Shown so far: viewing (phase 2, local) and create → upload → exclude → delete (phase 3, local and hosted). Still to do: one Playwright run covering every goal in a single flow, including Run (local) and the results tab.
+- [~] 4. **UP-NFR1** is shown byte-for-byte: after the full flow (upload → incremental analysis → push), every pre-existing manifest record, crop, decision and Unit L label is unchanged, apart from appended records and refreshed layout fields. Shown in parts on real data: phase 4 (existing records identical apart from layout, crops unchanged, anchors kept) and phase 5 (pull → incremental → push; volume raw images and `reviews/` byte-identical). Still to do: one run that starts from an upload through the app.
+- [x] 5. The full suite passes (baseline 741 passed, 1 skipped; now **1249 passed, 1 skipped**); SAST (bandit) and SCA (pip-audit) show no unaddressed HIGH findings (re-checked 2026-10-28: bandit no HIGH in `magniprep/`, no MEDIUM+ in the phase 4–6 modules; pip-audit clean). *Re-check after every phase.*
+- [x] 6. Docs are updated: hosting runbook, setup-screen hosted hint, and a pointer in the main progress log.
 
 ### §11 acceptance items
 - [x] 1. Viewing (phase 2): thumbnails, viewer, cache hit. Covered by tests and Playwright.
@@ -58,7 +58,7 @@ The feature is complete when **all** of the following are checked:
 - [x] Two users create the same object name (3): concurrent create test → exactly one 201.
 - [x] Two users upload the same file name (3): concurrent upload test → one 409, temp file removed.
 - [x] Upload interrupted (3): short body → no visible file; the incoming sweep removes temp files older than 1 h.
-- [ ] Fly auto-stop mid-upload (3 / 6): handled as an interrupted upload; live check in phase 6.
+- [x] Fly auto-stop mid-upload (3 / 6): handled as an interrupted upload (tests). Live: a 47.6 MB upload at 256 KiB/s (191 s) completed; HTTP traffic keeps the machine running, so auto-stop does not cut an active upload.
 - [x] 16-bit / RGB / corrupt file (3): 415 tests.
 - [x] Decompression bomb (2 + 3): the header-only refusal exists and is tested for viewing (`read_dimensions`, 413 on display). Upload refusal is phase 3.
 - [x] Same stem, different extension (1 + 3): the rule `find_stem_collision` is done; the 409 at the API, and checking across all images of the level, are phase 3.
@@ -163,10 +163,15 @@ Pure, file-system-level logic with no HTTP or UI.
 - [x] 0. Pre-deploy backup of the live `reviews/` + `output/` (read-only tar): `~/magnisynth-backups/pre-phase6-20261027-195703` (247 decision lines, 6 manifests, 452 MB). Raw images on the volume were unchanged (no uploads existed) and match the local copy.
 - [x] 6.1 `deploy/Dockerfile` CMD flags (`--cache-root /data/cache --trash-root /data/trash`); `fly.toml` `initial_size = "10gb"`; `tests/test_deploy_config.py`.
 - [x] 6.2 `flyctl volumes extend` to 10 GB (2026-10-27, no restart; `/data` now 9.8 G, 7.6 G free). Fly reports scheduled daily volume snapshots, retention 5.
-- [ ] 6.3 Deploy (`flyctl deploy --config deploy/fly.toml --dockerfile deploy/Dockerfile .`). **Blocked:** Claude's deploy command was refused by the auto-mode permission classifier ("Production Deploy"); the stakeholder runs it or allows it. Then the smoke test (runbook §2.5) incl. `plan/smoke_upload_fly.py`.
-- [~] 6.4 Throttled large upload (§9.3): the script uploads a 47.6 MB image (the 50-megapixel cap makes 64 MB impossible for an 8-bit image) at 256 KiB/s. Passed on the local container; the live run waits for 6.3.
-- [~] 6.5 Memory load test (UP-NFR2): the deploy image under Docker with `--memory 512m --memory-swap 512m` on a copy of the live data. Uploads (incl. 47.6 MB) + 6 parallel full-size views of the largest images: app peak RSS 191 MB, container peak 322 MB including page cache, no OOM kill. Stay at 512 MB. The live run waits for 6.3.
-- [ ] 6.6 First raw-image backup (UP-FR40) and a real pull/push round trip: need the deployed image (it contains `sync_apply`).
+- [x] 6.3 Deployed 2026-10-28 as release v5 (the stakeholder allowed the command after the auto-mode classifier first refused it). The app runs with `--cache-root /data/cache --trash-root /data/trash`. Smoke test from outside Fly with `plan/smoke_upload_fly.py`: all checks passed (signed-out 401s, guest sign-in, create, uploads, object page, thumbnail, delete).
+- [x] 6.4 Throttled large upload (§9.3): a 47.6 MB image (the 50-megapixel cap makes 64 MB impossible for an 8-bit image) at 256 KiB/s finished in 191 s through Fly's proxy (201). Also passed on the local container.
+- [x] 6.5 Memory load test (UP-NFR2):
+  - Live: uploads + 6 parallel full-size views of the largest images, all served (slowest 6.1 s). The app's peak RSS was 178 MB and the machine did not restart.
+  - Local Docker at `--memory 512m`: 191 MB peak, no OOM kill.
+  - **Decision: stay at 512 MB.**
+- [x] 6.6 First live raw-image backup (`plan/backup_fly.sh`): `reviews/` + `output/` arrived through the checked transfer. The smoke-test object (created and deleted) was skipped with the WARNING. The marker is set to `2026-10-28T00:19:12.077217+00:00`, at `~/magnisynth-backups/20261027-201948`.
+  - A live `pull_uploads_fly.sh` ran the machine's `sync_apply status` (nothing to pull); `push_results_fly.sh` reported nothing to push.
+  - The smoke-test object stays in `/data/trash` until it is purged (about 48 MB; it can be removed sooner over SSH).
 
 ---
 

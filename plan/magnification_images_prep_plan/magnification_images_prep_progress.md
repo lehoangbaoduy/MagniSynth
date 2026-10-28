@@ -867,3 +867,20 @@ This section is cumulative — every time an implementation detail the plan left
 7. **Chaining composition formula and disagreement handling** (Unit D): see Unit D section above for the full derivation and rationale.
 8. **Chaining accepts one image per intermediate level, not a candidate set** (Unit D, carries into Unit E scope): a sample can have multiple images at an intermediate magnification level, but `chaining.py` requires the caller to already know which specific one to chain through. Unit E's pipeline orchestration will need its own strategy (likely a per-candidate registration search, picking the highest-confidence match) for selecting among multiple candidates — this was not addressed by the plan and is flagged here rather than silently assumed away.
 9. **Chain disagreement tolerance (20px) has no stakeholder-confirmed value**, unlike the confidence-threshold placeholder the plan at least names as pending tuning — carried forward as an explicit, flagged placeholder in `ChainConfig`.
+
+---
+
+## Follow-on feature: object folders, uploads and raw-image viewing (2026-10-27/28)
+
+Built on branch `feature/upload-objects` in six phases. The review app (local and
+hosted) can create objects, upload, view, delete and exclude raw images. Uploads
+are analysed locally, incrementally (appending to existing results, keeping
+anchors), and round-tripped to the Fly volume with snapshot-checked pull/push
+scripts and raw-image backups; the hosted app never runs the pipeline. Deployed to
+Fly 2026-10-28 (release v5, volume 10 GB).
+
+- Requirements: [upload_features_PRD.md](upload_features_PRD.md)
+- Process: [upload_features_master_prompt.md](upload_features_master_prompt.md)
+- Progress, checklists, review findings and decisions: [upload_features_progress.md](upload_features_progress.md)
+- Operating it: [../hosting_runbook.md](../hosting_runbook.md) §3, §4 and §6
+
