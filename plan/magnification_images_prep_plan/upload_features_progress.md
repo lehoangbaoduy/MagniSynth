@@ -31,9 +31,9 @@ Each unit goes through the harness-os pipeline: Constitution → Specification �
 The feature is complete when **all** of the following are checked:
 - [x] 1. Every PRD §11 acceptance item (1–16) passes (item 9 checked live on 2026-10-28).
 - [x] 2. Every PRD §10 edge-case row has a test or a recorded verification (all 24; auto-stop during an upload checked live).
-- [~] 3. Every PRD §2 goal is demonstrated end to end in a Playwright run on a scratch copy (local and hosted mode). Shown so far: viewing (phase 2, local) and create → upload → exclude → delete (phase 3, local and hosted). Still to do: one Playwright run covering every goal in a single flow, including Run (local) and the results tab.
-- [~] 4. **UP-NFR1** is shown byte-for-byte: after the full flow (upload → incremental analysis → push), every pre-existing manifest record, crop, decision and Unit L label is unchanged, apart from appended records and refreshed layout fields. Shown in parts on real data: phase 4 (existing records identical apart from layout, crops unchanged, anchors kept) and phase 5 (pull → incremental → push; volume raw images and `reviews/` byte-identical). Still to do: one run that starts from an upload through the app.
-- [x] 5. The full suite passes (baseline 741 passed, 1 skipped; now **1249 passed, 1 skipped**); SAST (bandit) and SCA (pip-audit) show no unaddressed HIGH findings (re-checked 2026-10-28: bandit no HIGH in `magniprep/`, no MEDIUM+ in the phase 4–6 modules; pip-audit clean). *Re-check after every phase.*
+- [x] 3. Every PRD §2 goal is demonstrated end to end in a Playwright run on a scratch copy (local and hosted mode): see "End-to-end acceptance run" below.
+- [x] 4. **UP-NFR1** is shown byte-for-byte: after the full flow (upload → incremental analysis → push), every pre-existing manifest record, crop, decision and Unit L label is unchanged, apart from appended records and refreshed layout fields: see "End-to-end acceptance run" below.
+- [x] 5. The full suite passes (baseline 741 passed, 1 skipped; now **1252 passed, 1 skipped**); SAST (bandit) and SCA (pip-audit) show no unaddressed HIGH findings (re-checked 2026-10-28: bandit no HIGH in `magniprep/`, no MEDIUM+ in the phase 4–6 modules; pip-audit clean). *Re-check after every phase.*
 - [x] 6. Docs are updated: hosting runbook, setup-screen hosted hint, and a pointer in the main progress log.
 
 ### §11 acceptance items
@@ -442,6 +442,39 @@ Status: **Done** (2026-10-27; workflow run 5 completed; decisions 108 implement,
   - Local incremental analysis: 1 min 34 s, 2 new records.
   - Push: 0.9 s, applied.
   - Result: the volume's `output/` is identical to the local one, and the volume's raw images and `reviews/` are byte-for-byte unchanged.
+
+### End-to-end acceptance run (exit criteria 3 and 4), 2026-10-28
+On scratch copies of the live data (`~/magnisynth-backups/pre-phase6-…`). Afterwards the scratch data was deleted; screenshots are in `.playwright-mcp/criteria-*.png`.
+
+- **Setup:**
+  - "Volume": the deploy image in Docker at 512 MB, in hosted mode with a passphrase.
+  - Browser access goes through a local stand-in for Fly's TLS proxy, which presents the `https://` Origin. Chromium does not let Playwright override `Origin` itself.
+  - "Owner": the local app on a second copy.
+  - Round trip: the real pull/push scripts with the stub `flyctl`.
+- **Hosted (guest "Ana"), Playwright:**
+  - sign in;
+  - New object "Leaf test (copy), v1": the 5x overview, then four 10x images, with progress and thumbnails (goals 1, 2);
+  - states incomplete → awaiting analysis (goal 5);
+  - the full-size viewer at 5120×3840 (goal 3);
+  - mark 10x-3 excluded, and delete 10x-4 with its two-step confirm (goal 4);
+  - Run refused with "…awaiting analysis on the owner's machine";
+  - on Honeybee (analysed), no Delete on referenced images; upload `20x-97.tif` → "Analysed · new images awaiting analysis" with the UP-FR32 note (goals 4, 5).
+- **Round trip (goal 6):**
+  - pull: Honeybee got 1 new file plus its results and snapshot; Leaf got 4 files.
+  - local Playwright: the states show; Run on both objects → Honeybee is analysed incrementally and Leaf in full (about 3 min 15 s) → results tab: Honeybee 2 new pending pairs next to its existing decisions; Leaf 2 pairs with crops.
+  - push: both applied.
+  - hosted: Leaf now shows "analysed" and Run opens its results.
+- **UP-NFR1 on the volume after the whole flow** (record/compare script):
+  - all 151 existing records in 6 manifests are unchanged apart from layout fields (85 layout-refreshed); 2 records were appended;
+  - all 143 existing crops are byte-identical, and 4 crops are new;
+  - `review_decisions.jsonl` is byte-identical;
+  - all 113 Unit L labels are still present.
+- **Bug found and fixed (test-first):**
+  - The local confirmation screen labelled an object with new images "already analysed — reuse", although the run analyses its new images.
+  - Both inspect endpoints now report `new_count`. Locally the screen says "N new image(s) — only these are analysed, existing results kept"; on the hosted app, "already analysed — opens its results; N new image(s) await the owner's machine".
+  - Re-checked in the browser on the rebuilt local app.
+  - 3 tests in `tests/test_setup_endpoints.py`.
+- **Testing slip (no app defect):** a second scripted upload went to 10x because the form had reset its level after the first upload. The stray image was deleted through the UI, which also showed that a new image can be deleted from an analysed object.
 
 ---
 

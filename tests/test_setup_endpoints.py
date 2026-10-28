@@ -251,3 +251,31 @@ class TestSymlinksAndErrorText:
     def test_too_many_objects_in_one_run_are_refused(self, srv):
         status, body = srv.post("/api/run", {"objects": [f"Bee{i}" for i in range(500)]})
         assert status == 400 and "too many" in body["error"].lower()
+
+
+class TestConfirmScreenNewImages:
+    """Found in the phase 6 end-to-end run: the confirmation screen called an
+    object with new images "already analysed — reuse", although the run
+    analyses its new images (UP-FR25). The inspect report now carries the
+    object's new-image count, and the screen words it accordingly."""
+
+    def _analysed_bee_with_a_new_image(self, srv):
+        from tests.sync_fixtures import record
+        write_manifest_json([record("Bee", high="10x/10x_1.bmp")],
+                            pair_output_dir(srv.output_root, "Bee", 5, 10) / "manifest.json")
+        _touch(srv.input_root, "Bee/10x/10x_2.bmp")
+
+    def test_inspect_reports_how_many_new_images_an_analysed_object_has(self, srv):
+        self._analysed_bee_with_a_new_image(srv)
+        report = srv.get("/api/inspect?path=Bee")[1]
+        assert report["already_processed"] is True and report["new_count"] == 1
+        report = srv.post("/api/inspect-path", {"path": str(srv.input_root / "Bee")})[1]
+        assert report["new_count"] == 1
+
+    def test_an_object_without_results_has_no_new_count(self, srv):
+        assert srv.get("/api/inspect?path=Hydrilla")[1].get("new_count", 0) == 0
+
+    def test_the_confirm_screen_words_new_images_as_analysed_not_reused(self):
+        assert "new_count" in _INDEX_HTML
+        assert "only these are analysed" in _INDEX_HTML
+        assert "await the owner" in _INDEX_HTML

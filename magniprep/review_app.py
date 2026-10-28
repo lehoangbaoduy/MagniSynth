@@ -77,7 +77,7 @@ from magniprep.rate_limit import WriteBudget
 from magniprep.uploads import SpaceGuard
 from magniprep.image_header import ImageTooLargeError, UnreadableImageError, read_dimensions
 from magniprep.object_routes import annotate_browse_states, object_view, raw_image_path
-from magniprep.object_state import ObjectNotFoundError
+from magniprep.object_state import ObjectNotFoundError, object_status
 from magniprep.review_ui_object import OBJECT_CSS, OBJECT_HTML, OBJECT_JS
 from magniprep.review_ui_setup import SETUP_CSS, SETUP_HTML, SETUP_JS
 from magniprep.thumbnails import get_thumbnail
@@ -635,6 +635,16 @@ def make_handler(
                 return
             self._send_json(annotate_browse_states(listing, input_root, output_root))
 
+        def _with_new_count(self, report: dict) -> dict:
+            """An analysed object with new images is analysed again (incrementally,
+            UP-FR25) locally, so the confirm screen must not call it "reused"."""
+            if report.get("already_processed") and not report.get("external"):
+                try:
+                    report["new_count"] = object_status(input_root, output_root, report["name"]).new_count
+                except (ValueError, OSError):
+                    report["new_count"] = 0
+            return report
+
         def _handle_inspect(self, query: dict) -> None:
             rel = query.get("path", [None])[0]
             if not rel:
@@ -645,7 +655,7 @@ def make_handler(
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, 400)
                 return
-            self._send_json(report)
+            self._send_json(self._with_new_count(report))
 
         def _handle_inspect_path(self) -> None:
             payload = self._read_json_body()
@@ -666,7 +676,7 @@ def make_handler(
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, 400)
                 return
-            self._send_json(report)
+            self._send_json(self._with_new_count(report))
 
         def _handle_run(self) -> None:
             payload = self._read_json_body()

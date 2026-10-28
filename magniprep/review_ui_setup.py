@@ -449,19 +449,27 @@ async function refreshReports() {
 async function showConfirm() {
   await refreshReports();
   const objects = distinctObjects();
-  const fresh = objects.filter(o => !o.already_processed).length;
+  const hosted = document.body.classList.contains("hosted");
+  // An analysed object with new images is analysed again locally, only for the new
+  // images (UP-FR25); the hosted app only opens its results (UP-FR26).
+  const grows = o => o.already_processed && (o.new_count || 0) > 0 && !hosted;
+  const fresh = objects.filter(o => !o.already_processed || grows(o)).length;
   document.getElementById("confirmCount").textContent = String(objects.length);
   document.getElementById("confirmUnit").textContent = "distinct object" + (objects.length === 1 ? "" : "s") + " will be analysed";
   document.getElementById("confirmLede").textContent = fresh
-    ? fresh + " new — the algorithm will run for these, which can take a few minutes each. Objects already analysed are reused as they are."
+    ? fresh + " to analyse — the algorithm will run for these, which can take a few minutes each. For objects analysed before, only their new images are analysed; their existing results and reviews are kept."
     : "All of these were analysed before, so their existing results are reused and your reviews are kept.";
   document.getElementById("confirmError").textContent = "";
   const rows = document.getElementById("confirmRows");
   rows.innerHTML = "";
   for (const o of objects) {
+    const newImages = (o.new_count || 0) > 0;
+    const label = !o.already_processed ? "new"
+      : grows(o) ? o.new_count + " new image(s) — only these are analysed, existing results kept"
+      : newImages ? "already analysed — opens its results; " + o.new_count + " new image(s) await the owner's machine"
+      : "already analysed — reuse";
     const li = el("li", {}, el("span", { class: "name", text: o.name }),
-      el("span", { class: "s-state " + (o.already_processed ? "reused" : "queued"),
-        text: o.already_processed ? "already analysed — reuse" : "new" }));
+      el("span", { class: "s-state " + (o.already_processed && !grows(o) ? "reused" : "queued"), text: label }));
     if (o.already_processed) {
       const box = el("input", { type: "checkbox", id: "rerun-" + o.name });
       box.checked = setup.rerun.has(o.name);
