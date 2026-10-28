@@ -18,7 +18,7 @@ Legend: `[x]` done and verified · `[~]` partly done (what remains is noted) · 
 | 3 — Create / upload / delete / exclude | UP-3 / MAGNI-DOM-011 | [x] **Done** (workflow run 5 completed) |
 | 4 — Incremental analysis | UP-4 / MAGNI-DOM-012 | [x] Done |
 | 5 — Round trip (pull / push / backup) | UP-5 / MAGNI-DOM-013 | [x] Done |
-| 6 — Hosted rollout | UP-6 | [ ] Not started — **needs stakeholder go-ahead** (outward-facing) |
+| 6 — Hosted rollout | UP-6 | [~] In progress — go-ahead given 2026-10-27; volume extended, deploy awaits the stakeholder |
 
 Each unit goes through the harness-os pipeline: Constitution → Specification → Test Suite (RED observed by the gate) → Generate Code → Code Review (QA/QC plus security), then trace and record.
 
@@ -160,12 +160,13 @@ Pure, file-system-level logic with no HTTP or UI.
 - [ ] Live run against Fly: needs the phase 6 deploy first (the volume's image does not contain `sync_apply` yet) and the stakeholder's go-ahead.
 
 ## Phase 6 — Hosted rollout (Unit UP-6) — **requires stakeholder go-ahead**
-- [ ] 6.1 `deploy/Dockerfile` CMD flags (`--cache-root /data/cache --trash-root /data/trash`).
-- [ ] 6.2 `flyctl volumes extend` to 10 GB.
-- [ ] 6.3 Deploy, then smoke test from another network (runbook §2.5) plus an upload.
-- [ ] 6.4 Throttled 64 MB upload (§9.3).
-- [ ] 6.5 Memory load test (UP-NFR2); move to 1 GB only on an out-of-memory kill.
-- [ ] 6.6 First raw-image backup (UP-FR40).
+- [x] 0. Pre-deploy backup of the live `reviews/` + `output/` (read-only tar): `~/magnisynth-backups/pre-phase6-20261027-195703` (247 decision lines, 6 manifests, 452 MB). Raw images on the volume were unchanged (no uploads existed) and match the local copy.
+- [x] 6.1 `deploy/Dockerfile` CMD flags (`--cache-root /data/cache --trash-root /data/trash`); `fly.toml` `initial_size = "10gb"`; `tests/test_deploy_config.py`.
+- [x] 6.2 `flyctl volumes extend` to 10 GB (2026-10-27, no restart; `/data` now 9.8 G, 7.6 G free). Fly reports scheduled daily volume snapshots, retention 5.
+- [ ] 6.3 Deploy (`flyctl deploy --config deploy/fly.toml --dockerfile deploy/Dockerfile .`). **Blocked:** Claude's deploy command was refused by the auto-mode permission classifier ("Production Deploy"); the stakeholder runs it or allows it. Then the smoke test (runbook §2.5) incl. `plan/smoke_upload_fly.py`.
+- [~] 6.4 Throttled large upload (§9.3): the script uploads a 47.6 MB image (the 50-megapixel cap makes 64 MB impossible for an 8-bit image) at 256 KiB/s. Passed on the local container; the live run waits for 6.3.
+- [~] 6.5 Memory load test (UP-NFR2): the deploy image under Docker with `--memory 512m --memory-swap 512m` on a copy of the live data. Uploads (incl. 47.6 MB) + 6 parallel full-size views of the largest images: app peak RSS 191 MB, container peak 322 MB including page cache, no OOM kill. Stay at 512 MB. The live run waits for 6.3.
+- [ ] 6.6 First raw-image backup (UP-FR40) and a real pull/push round trip: need the deployed image (it contains `sync_apply`).
 
 ---
 

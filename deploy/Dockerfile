@@ -18,5 +18,7 @@ EXPOSE 8080
 
 # FLY_APP_NAME is set by Fly; the public host is <app>.fly.dev. The passphrase
 # comes from the MAGNIPREP_PASSPHRASE secret (never from this file).
-# Fly-Client-IP keys the wrong-guess limiter per visitor.
-CMD ["sh", "-c", "exec python -m magniprep.review_app output 'magnification images' --bind 0.0.0.0 --port 8080 --hosted-host \"$FLY_APP_NAME.fly.dev\" --client-ip-header Fly-Client-IP"]
+# Fly-Client-IP keys the wrong-guess limiter per visitor. Thumbnails/in-progress
+# uploads and deleted items live on the volume beside the data root, never in it
+# (upload_features_PRD §9.1).
+CMD ["sh", "-c", "exec python -m magniprep.review_app output 'magnification images' --bind 0.0.0.0 --port 8080 --hosted-host \"$FLY_APP_NAME.fly.dev\" --client-ip-header Fly-Client-IP --cache-root /data/cache --trash-root /data/trash"]

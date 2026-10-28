@@ -16,7 +16,9 @@ primary_region = "iad"
 [mounts]
   source = "magni_data"
   destination = "/data"
-  initial_size = "4gb"
+  # Only used when a volume is created; the existing one was extended with
+  # `flyctl volumes extend` (uploads, upload_features_PRD §9.3).
+  initial_size = "10gb"
 
 [[vm]]
   size = "shared-cpu-1x"

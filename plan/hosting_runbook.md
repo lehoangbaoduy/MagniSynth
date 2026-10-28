@@ -104,7 +104,9 @@ refuses to start otherwise); the image's start command passes them with
 `--cache-root /data/cache --trash-root /data/trash` (upload rollout, phase 6,
 which also extends the volume to 10 GB).
 
-`deploy/fly.toml` asks for a 4 GB volume, a `shared-cpu-1x` machine with 512 MB
+`deploy/fly.toml` asks for a 10 GB volume (the original 4 GB volume was extended
+to 10 GB on 2026-10-27 with `flyctl volumes extend <vol-id> -s 10`, no restart
+needed; volumes can grow but never shrink), a `shared-cpu-1x` machine with 512 MB
 (one high-mag decode peaked near 100 MB in testing, so more RAM helps if
 several people browse at once), and auto-stop when idle.
 
@@ -148,6 +150,12 @@ tar cf - --exclude='*Zone.Identifier' output "magnification images" reviews \
    "already analysed" folders; opening one shows the cards; click Accept once
    and confirm the last line of `reviews/review_decisions.jsonl` has
    `"actor": "guest:<your name>"`.
+   For uploads, run `plan/smoke_upload_fly.py` from your own terminal (it asks
+   for the passphrase): it checks the routes are closed when signed out,
+   creates a test object, uploads to it (including a ~48 MB image throttled to
+   256 KiB/s, about 3 minutes, to prove Fly's proxy keeps slow uploads open),
+   opens six of the largest images at full size at once, then deletes the
+   test object. Afterwards `flyctl machine status` should show no restart.
 
 ## 3. Updating
 
@@ -173,8 +181,10 @@ tar cf - --exclude='*Zone.Identifier' output "magnification images" reviews \
 Both `reviews/` and `output/` change on the volume (decisions, and manual
 anchors that rewrite crops and manifests in place) and none of it is in git.
 **Raw images uploaded through the app exist only on the volume.** Run
-`plan/backup_fly.sh` regularly, and before exporting the dataset. Fly can
-also snapshot volumes **(unverified: check retention and cost)**.
+`plan/backup_fly.sh` regularly, and before exporting the dataset. Fly also
+takes **scheduled daily snapshots** of the volume, keeping 5 (shown by
+`flyctl volumes show <vol-id>`, seen 2026-10-27); they are a last resort for
+the whole volume, not a substitute for the backups below.
 
 Each run writes `~/magnisynth-backups/<date-time>/` with all of `reviews/` and
 `output/`, plus `magnification images/<object>/` for **only** the objects
