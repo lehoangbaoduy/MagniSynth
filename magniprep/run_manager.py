@@ -7,7 +7,9 @@ each on a worker thread while `status` can be polled for progress.
 Objects that already have results under `output_root` are REUSED, not
 re-run: `run_sample` overwrites manifests, which would silently destroy manual
 anchors and layout data. An explicit `rerun` is honoured, but the old
-manifests are copied to `backup_root` first.
+manifests are copied to `backup_root` first. An object with results AND new
+images runs the incremental runner instead, which only appends
+(upload_features_PRD UP-FR25).
 """
 import shutil
 import sys
@@ -20,6 +22,7 @@ from typing import Callable
 from magniprep.chaining import ChainConfig
 from magniprep.config import PipelineConfig
 from magniprep.folder_browser import inspect_absolute_folder, inspect_folder
+from magniprep.incremental import run_sample_incremental
 from magniprep.object_paths import (
     REGISTRY_FILENAME,
     load_registry,
@@ -27,6 +30,7 @@ from magniprep.object_paths import (
     resolve_sample,
     sample_root,
 )
+from magniprep.object_state import NEW_IMAGES, object_status
 from magniprep.pipeline import run_sample
 from magniprep.registration import RegistrationConfig
 
@@ -57,6 +61,8 @@ class RunManager:
         registration_config: RegistrationConfig | None = None,
         chain_config: ChainConfig | None = None,
         runner: Callable = run_sample,
+        incremental_runner: Callable = run_sample_incremental,
+        analyse_new_images: bool = True,
     ):
         self._input_root = Path(input_root)
         self._output_root = Path(output_root)
@@ -68,6 +74,9 @@ class RunManager:
         self._registration_config = registration_config or RegistrationConfig()
         self._chain_config = chain_config or ChainConfig()
         self._runner = runner
+        self._incremental_runner = incremental_runner
+        # False on the hosted app, which never runs the pipeline (UP-FR26).
+        self._analyse_new_images = analyse_new_images
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._state = "idle"
@@ -147,11 +156,12 @@ class RunManager:
                 if rerun_report["ok"]:
                     rerun_names.add(rerun_report["name"])
             rerun_names &= set(reports)
-            entries = [
-                {"name": name, "state": REUSED if name in processed and name not in rerun_names else QUEUED,
-                 "error": None, "rerun": name in rerun_names}
-                for name in reports
-            ]
+            entries = []
+            for name in reports:
+                incremental = name in processed and name not in rerun_names and self._has_new_images(name)
+                reused = name in processed and name not in rerun_names and not incremental
+                entries.append({"name": name, "state": REUSED if reused else QUEUED, "error": None,
+                                "rerun": name in rerun_names, "incremental": incremental})
             first = next((e for e in entries if e["state"] == QUEUED), None)
             if first is not None:
                 first["state"] = RUNNING
@@ -177,6 +187,12 @@ class RunManager:
                 "elapsed_seconds": round(end - self._started, 1),
                 "objects": [{"name": o["name"], "state": o["state"], "error": o["error"]} for o in self._objects],
             }
+
+    def is_busy(self, name: str) -> bool:
+        """True while `name` is queued or running in the current analysis run
+        (upload_features_PRD UP-FR27: its files must not change under it)."""
+        with self._lock:
+            return any(o["name"] == name and o["state"] in (QUEUED, RUNNING) for o in self._objects)
 
     def session_objects(self) -> list[str]:
         """Objects of the latest run that have results, in the order they were chosen."""
@@ -223,7 +239,8 @@ class RunManager:
             # input_root for a sample discovered there -- an external one
             # (chosen via the native folder picker) needs its own parent.
             run_root = sample_root(self._input_root, entry["name"], self._registry_path)
-            self._runner(
+            runner = self._incremental_runner if entry["incremental"] else self._runner
+            runner(
                 sample, run_root, self._output_root,
                 self._config, self._registration_config, self._chain_config, run_id,
             )
@@ -233,6 +250,16 @@ class RunManager:
             self._set(entry, FAILED, f"{type(exc).__name__} — see the server log for details")
         else:
             self._set(entry, DONE)
+
+    def _has_new_images(self, name: str) -> bool:
+        """Only objects inside the data root can have uploads; any doubt (an
+        external object, unreadable results) keeps the safe REUSED answer."""
+        if not self._analyse_new_images or name in load_registry(self._registry_path):
+            return False
+        try:
+            return object_status(self._input_root, self._output_root, name).state == NEW_IMAGES
+        except (ValueError, OSError):
+            return False
 
     def _backup_manifests(self, name: str, run_id: str) -> None:
         source = self._output_root / name

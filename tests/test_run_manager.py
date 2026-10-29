@@ -9,7 +9,7 @@ import threading
 import pytest
 
 from magniprep.folder_browser import PathOutsideRootError
-from magniprep.manifest import pair_output_dir, write_manifest_json
+from magniprep.manifest import ManifestRecord, pair_output_dir, write_manifest_json
 from magniprep.run_manager import InvalidSelectionError, RunBusyError, RunManager
 
 
@@ -318,3 +318,83 @@ class TestRerunSelectorSafety:
         mgr = _manager(env, FakeRunner())
         with pytest.raises(InvalidSelectionError):
             mgr.start(["A"], rerun=[f"x{i}" for i in range(MAX_OBJECTS_PER_RUN + 1)])
+
+
+class TestIncrementalRun:
+    """upload_features_PRD UP-FR25: an object with new images runs the incremental
+    runner (appending only), never the full one, and needs no Re-run tick."""
+
+    def _analysed(self, env, name="A"):
+        _, out, _ = env
+        record = ManifestRecord(
+            sample=name, low_mag=5, high_mag=10, low_image=f"{name}/5x.bmp", high_image=f"{name}/10x/10x_1.bmp",
+            pair_kind="adjacent", status="matched", crop_box=None, scale=0.5, confidence=0.9,
+            confidence_threshold_used=None, registration_method="pyramid", chain_hops=(),
+            chain_intermediate_images=(), reason=None, output_crop_path=None, run_id="r", pipeline_version="v",
+        )
+        write_manifest_json([record], pair_output_dir(out, name, 5, 10) / "manifest.json")
+
+    def _manager(self, env, full, incremental):
+        root, out, backups = env
+        return RunManager(root, out, backups, runner=full, incremental_runner=incremental)
+
+    def test_an_object_with_new_images_runs_incrementally(self, env):
+        self._analysed(env)
+        _touch(env[0], "A/10x/10x_2.bmp")
+        full, incremental = FakeRunner(), FakeRunner()
+        mgr = self._manager(env, full, incremental)
+        mgr.start(["A"])
+        mgr.wait(5)
+        assert incremental.calls == ["A"] and full.calls == []
+        assert {o["name"]: o["state"] for o in mgr.status()["objects"]} == {"A": "done"}
+
+    def test_an_analysed_object_without_new_images_is_still_reused(self, env):
+        self._analysed(env)
+        full, incremental = FakeRunner(), FakeRunner()
+        mgr = self._manager(env, full, incremental)
+        mgr.start(["A"])
+        mgr.wait(5)
+        assert incremental.calls == [] and full.calls == []
+        assert mgr.status()["objects"][0]["state"] == "reused"
+
+    def test_an_explicit_rerun_still_uses_the_full_runner(self, env):
+        self._analysed(env)
+        _touch(env[0], "A/10x/10x_2.bmp")
+        full, incremental = FakeRunner(), FakeRunner()
+        mgr = self._manager(env, full, incremental)
+        mgr.start(["A"], rerun=["A"])
+        mgr.wait(5)
+        assert full.calls == ["A"] and incremental.calls == []
+
+    def test_unreadable_results_are_reused_never_run_incrementally(self, env):
+        _, out, _ = env
+        pair = pair_output_dir(out, "A", 5, 10)
+        pair.mkdir(parents=True)
+        (pair / "manifest.json").write_text("{broken")
+        _touch(env[0], "A/10x/10x_2.bmp")
+        full, incremental = FakeRunner(), FakeRunner()
+        mgr = self._manager(env, full, incremental)
+        mgr.start(["A"])
+        mgr.wait(5)
+        assert incremental.calls == [] and full.calls == []
+
+    def test_a_manager_that_may_not_analyse_new_images_reuses_them(self, env):
+        self._analysed(env)
+        _touch(env[0], "A/10x/10x_2.bmp")
+        root, out, backups = env
+        full, incremental = FakeRunner(), FakeRunner()
+        mgr = RunManager(root, out, backups, runner=full, incremental_runner=incremental, analyse_new_images=False)
+        mgr.start(["A"])
+        mgr.wait(5)
+        assert incremental.calls == [] and full.calls == []
+        assert mgr.status()["objects"][0]["state"] == "reused"
+
+    def test_an_external_object_never_takes_the_state_of_a_same_named_data_folder(self, tmp_path, env):
+        from magniprep.object_paths import register_external_object
+        root, _, _ = env
+        self._analysed(env)
+        _touch(root, "A/10x/10x_2.bmp")  # the data-root "A" has new images; the external "A" is another folder
+        _touch(tmp_path / "elsewhere", "A/5x.bmp", "A/10x/10x_1.bmp")
+        mgr = self._manager(env, FakeRunner(), FakeRunner())
+        register_external_object(mgr.registry_path, "A", tmp_path / "elsewhere" / "A")
+        assert mgr._has_new_images("A") is False

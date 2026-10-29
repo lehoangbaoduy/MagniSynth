@@ -393,3 +393,27 @@ class TestSymlinkLoopsAreRefusedNotRaised:
         loop.symlink_to(loop)
         with pytest.raises(ValueError):
             inspect_absolute_folder(root, loop)
+
+
+class TestMixedResolution:
+    """upload_features_PRD UP-FR16: chaining and crop size assume one sensor resolution."""
+
+    def _img(self, path, shape):
+        import cv2
+        import numpy as np
+        path.parent.mkdir(parents=True, exist_ok=True)
+        assert cv2.imwrite(str(path), np.full(shape, 90, dtype=np.uint8))
+
+    def test_different_sizes_are_a_blocking_error(self, tmp_path):
+        self._img(tmp_path / "Obj" / "5x.bmp", (48, 64))
+        self._img(tmp_path / "Obj" / "10x images" / "10x_1.bmp", (24, 32))
+        report = inspect_folder(tmp_path, "Obj")
+        codes = {p["code"]: p["severity"] for p in report["problems"]}
+        assert codes.get("mixed_resolution") == "error" and report["ok"] is False
+
+    def test_same_sizes_and_excluded_outliers_are_fine(self, tmp_path):
+        self._img(tmp_path / "Obj" / "5x.bmp", (48, 64))
+        self._img(tmp_path / "Obj" / "10x images" / "10x_1.bmp", (48, 64))
+        self._img(tmp_path / "Obj" / "10x images" / "!10x_2.bmp", (24, 32))
+        report = inspect_folder(tmp_path, "Obj")
+        assert "mixed_resolution" not in {p["code"] for p in report["problems"]} and report["ok"] is True

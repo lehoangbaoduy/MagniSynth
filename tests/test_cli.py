@@ -131,3 +131,89 @@ class TestCliMain:
         runner = CliRunner()
         result = runner.invoke(main, [str(input_root), str(tmp_path / "output")])
         assert result.exit_code != 0
+
+
+class TestSampleSelection:
+    """upload_features_PRD UP-FR33: --sample limits the run; --incremental appends only."""
+
+    def _two_samples(self, tmp_path):
+        input_root = _make_synthetic_input_root(tmp_path)
+        other = input_root / "Other"
+        (other / "10x").mkdir(parents=True)
+        for rel in ("5x.tif", "10x/10x-1.tif"):
+            (other / rel).write_bytes((input_root / "Synth Sample" / rel).read_bytes())
+        return input_root
+
+    def test_sample_runs_only_the_named_objects(self, tmp_path):
+        input_root = self._two_samples(tmp_path)
+        output_root = tmp_path / "output"
+        result = CliRunner().invoke(main, [str(input_root), str(output_root), "--sample", "Other"])
+        assert result.exit_code == 0, result.output
+        assert (output_root / "Other" / "5x_to_10x" / "manifest.json").is_file()
+        assert not (output_root / "Synth Sample").exists()
+
+    def test_an_unknown_sample_is_a_usage_error(self, tmp_path):
+        input_root = self._two_samples(tmp_path)
+        result = CliRunner().invoke(main, [str(input_root), str(tmp_path / "output"), "--sample", "Nope"])
+        assert result.exit_code == 2 and "Nope" in result.output
+
+    def test_incremental_requires_sample(self, tmp_path):
+        input_root = self._two_samples(tmp_path)
+        result = CliRunner().invoke(main, [str(input_root), str(tmp_path / "output"), "--incremental"])
+        assert result.exit_code == 2 and "--sample" in result.output
+
+    def test_incremental_appends_new_images_and_keeps_existing_records(self, tmp_path):
+        input_root = _make_synthetic_input_root(tmp_path)
+        output_root = tmp_path / "output"
+        assert CliRunner().invoke(main, [str(input_root), str(output_root)]).exit_code == 0
+        manifest = output_root / "Synth Sample" / "5x_to_10x" / "manifest.json"
+        first = json.loads(manifest.read_text())[0]
+        sample_dir = input_root / "Synth Sample"
+        (sample_dir / "10x" / "10x-2.tif").write_bytes((sample_dir / "10x" / "10x-1.tif").read_bytes())
+        result = CliRunner().invoke(
+            main, [str(input_root), str(output_root), "--sample", "Synth Sample", "--incremental"]
+        )
+        assert result.exit_code == 0, result.output
+        records = json.loads(manifest.read_text())
+        assert [r["high_image"] for r in records] == ["Synth Sample/10x/10x-1.tif", "Synth Sample/10x/10x-2.tif"]
+        assert records[0]["crop_box"] == first["crop_box"] and records[0]["run_id"] == first["run_id"]
+
+    def test_incremental_with_nothing_new_says_so_and_succeeds(self, tmp_path):
+        input_root = _make_synthetic_input_root(tmp_path)
+        output_root = tmp_path / "output"
+        assert CliRunner().invoke(main, [str(input_root), str(output_root)]).exit_code == 0
+        result = CliRunner().invoke(
+            main, [str(input_root), str(output_root), "--sample", "Synth Sample", "--incremental"]
+        )
+        assert result.exit_code == 0, result.output
+        assert "no new images" in result.output
+
+    def test_incremental_on_an_unanalysed_object_fails(self, tmp_path):
+        input_root = _make_synthetic_input_root(tmp_path)
+        result = CliRunner().invoke(
+            main, [str(input_root), str(tmp_path / "output"), "--sample", "Synth Sample", "--incremental"]
+        )
+        assert result.exit_code == 1 and "no results" in result.output
+
+    def test_a_run_id_that_is_not_a_plain_name_is_refused(self, tmp_path):
+        input_root = _make_synthetic_input_root(tmp_path)
+        result = CliRunner().invoke(main, [str(input_root), str(tmp_path / "output"), "--run-id", "../x"])
+        assert result.exit_code == 2 and not (tmp_path / "x.jsonl").exists()
+
+    def test_one_failing_incremental_object_does_not_stop_the_others(self, tmp_path, monkeypatch):
+        import magniprep.cli as cli
+        input_root = self._two_samples(tmp_path)
+        calls = []
+
+        def flaky(sample, **kwargs):
+            calls.append(sample.name)
+            if sample.name == "Other":
+                raise OSError("disk trouble")
+            return []
+
+        monkeypatch.setattr(cli, "run_sample_incremental", flaky)
+        result = CliRunner().invoke(main, [
+            str(input_root), str(tmp_path / "output"), "--incremental", "--sample", "Other", "--sample", "Synth Sample",
+        ])
+        assert calls == ["Other", "Synth Sample"] and result.exit_code == 1
+        assert "Other: OSError" in result.output

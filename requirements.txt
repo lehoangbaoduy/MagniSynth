@@ -3,7 +3,7 @@
 # Install:  python -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
 numpy==2.5.3
 opencv-python-headless==5.0.0.93
-pillow==12.3.0
+pillow==13.0.0
 scikit-image==0.26.0
 tifffile==2026.9.15
 click==8.5.0

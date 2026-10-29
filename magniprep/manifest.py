@@ -13,6 +13,7 @@ the Unit D/E progress doc entries for the full rationale).
 """
 import csv
 import json
+import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -128,9 +129,17 @@ def _json_dict_to_record(d: dict) -> ManifestRecord:
 
 
 def write_manifest_json(records: list[ManifestRecord], path: Path) -> None:
+    """Written to a temp file and renamed into place, so a crash or full disk
+    leaves the previous manifest intact rather than a truncated one, which
+    object_state would treat as unreadable (locking the whole object)."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps([_record_to_json_dict(r) for r in records], indent=2))
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps([_record_to_json_dict(r) for r in records], indent=2))
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def read_manifest_json(path: Path) -> list[ManifestRecord]:

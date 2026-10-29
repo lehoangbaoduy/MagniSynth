@@ -16,7 +16,7 @@ import urllib.request
 import pytest
 
 from magniprep.hosted import HostedConfig, hosted_run_violation
-from magniprep.manifest import pair_output_dir, write_manifest_json
+from magniprep.manifest import ManifestRecord, pair_output_dir, write_manifest_json
 from magniprep.review_app import run_server
 
 HOST = "review.example.com"
@@ -164,3 +164,21 @@ class TestHostedRunViolationPolicy:
         assert hosted_run_violation(root, processed, [str(tmp_path)], []) is not None
         assert hosted_run_violation(root, processed, ["../data/Bee/../../etc"], []) is not None
         assert hosted_run_violation(root, processed, [], []) is not None  # nothing chosen
+
+
+class TestHostedNeverAnalysesNewImages:
+    """Security review (UP-4): uploads make an analysed object `new_images`; the
+    hosted Run must still only open its results (UP-FR26), never analyse them."""
+
+    def test_an_object_with_new_images_is_opened_not_analysed(self, hosted):
+        record = ManifestRecord(
+            sample="Bee", low_mag=5, high_mag=10, low_image="Bee/5x.bmp", high_image="Bee/10x/10x_1.bmp",
+            pair_kind="adjacent", status="matched", crop_box=None, scale=0.5, confidence=0.9,
+            confidence_threshold_used=None, registration_method="pyramid", chain_hops=(),
+            chain_intermediate_images=(), reason=None, output_crop_path=None, run_id="r", pipeline_version="v",
+        )
+        write_manifest_json([record], pair_output_dir(hosted["tmp"] / "output", "Bee", 5, 10) / "manifest.json")
+        _touch(hosted["input"], "Bee/10x/10x_2.bmp")
+        status, body = _call(hosted, "/api/run", method="POST", body={"objects": [str(hosted["input"] / "Bee")]})
+        assert status == 200
+        assert [o["state"] for o in body["objects"]] == ["reused"]

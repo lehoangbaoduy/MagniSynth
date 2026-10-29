@@ -10,6 +10,7 @@ DISTINCT objects) -> running (spinner + progress) -> workspace (per-object
 tabs over the existing review cards). Every server-supplied string reaches
 the page through textContent, never innerHTML.
 """
+from magniprep.review_ui_object import NEW_OBJECT_HTML
 
 SETUP_CSS = r"""
   [hidden] { display: none !important; }
@@ -151,9 +152,12 @@ SETUP_HTML = r"""
         <h2>Browse folders</h2>
         <p class="s-hint">Click a folder's name to open it, or "Add" to choose it.<span class="local-only"> Not just
           below the data root -- click a breadcrumb to step up and browse anywhere else on disk.</span></p>
-        <p class="s-hint hosted-only">On this shared site you can open folders that are already analysed (tagged
-          below). New analyses are run on the owner's machine.</p>
+        <p class="s-hint hosted-only">On this shared site you can create objects and upload their images
+          (New object…), view any object's images (Open), and open results that are already analysed. New analyses
+          are run on the owner's machine.</p>
         <div class="s-crumbs" id="crumbs"></div>
+        <button class="s-btn" id="newObjectBtn" type="button" hidden>New object…</button>
+        <!--new-object-form-->
         <ul class="s-list" id="browseList"></ul>
         <div class="s-error" id="browseError"></div>
       </div>
@@ -200,9 +204,14 @@ SETUP_HTML = r"""
 </div>
 """
 
+# The New object form (upload feature) lives in the Browse panel.
+SETUP_HTML = SETUP_HTML.replace("<!--new-object-form-->", NEW_OBJECT_HTML)
+
 SETUP_JS = r"""
 // ---- Unit S: folder selection, structure check, analysis run --------------
-const SCREENS = ["setup", "confirm", "running", "workspace"];
+const SCREENS = ["setup", "confirm", "running", "workspace", "object"];
+const BROWSE_STATE_LABELS = { incomplete: "incomplete", awaiting_analysis: "awaiting analysis",
+  analysed: "analysed", new_images: "new images awaiting analysis" };
 const RUN_POLL_MS = 1000;
 const ROLE_LABELS = { low_mag: "lowest magnification", high_mag: "higher magnification",
   excluded: "excluded", ignored: "ignored" };
@@ -289,6 +298,8 @@ function renderBrowser() {
     crumbs.appendChild(el("span", { class: "sep", text: "/" }));
     crumbs.appendChild(el("button", { class: "s-link", type: "button", text: c.name, onclick: () => browse(c.path) }));
   }
+  // New objects are created directly under the data root only (upload_features_PRD §5.3).
+  document.getElementById("newObjectBtn").hidden = !listing.is_data_root;
   const list = document.getElementById("browseList");
   list.innerHTML = "";
   if (!listing.entries.length) list.appendChild(el("li", { class: "s-empty", text: "No sub-folders here." }));
@@ -297,7 +308,15 @@ function renderBrowser() {
     const li = el("li", {},
       el("button", { class: "s-link name", type: "button", text: entry.name, onclick: () => browse(entry.path) }));
     if (entry.looks_like_object) li.appendChild(el("span", { class: "s-tag object", text: "looks like an object" }));
-    if (entry.processed) li.appendChild(el("span", { class: "s-tag done", text: "already analysed" }));
+    // The state tag (when present) already says whether results exist; showing both contradicted
+    // itself ("already analysed" next to "new images awaiting analysis").
+    if (entry.processed && !entry.state) li.appendChild(el("span", { class: "s-tag done", text: "already analysed" }));
+    if (entry.state) li.appendChild(el("span", { class: "s-tag state-" + entry.state,
+      text: BROWSE_STATE_LABELS[entry.state] || entry.state }));
+    if (entry.object_name) {
+      li.appendChild(el("button", { class: "s-btn", type: "button", text: "Open",
+        "aria-label": "Open " + entry.name, onclick: () => openObject(entry.object_name) }));
+    }
     if (entry.is_data_root) {
       // This IS the configured data root -- there is no name for "the whole
       // root" as a single object, so offer navigation (its name above),
@@ -430,19 +449,27 @@ async function refreshReports() {
 async function showConfirm() {
   await refreshReports();
   const objects = distinctObjects();
-  const fresh = objects.filter(o => !o.already_processed).length;
+  const hosted = document.body.classList.contains("hosted");
+  // An analysed object with new images is analysed again locally, only for the new
+  // images (UP-FR25); the hosted app only opens its results (UP-FR26).
+  const grows = o => o.already_processed && (o.new_count || 0) > 0 && !hosted;
+  const fresh = objects.filter(o => !o.already_processed || grows(o)).length;
   document.getElementById("confirmCount").textContent = String(objects.length);
   document.getElementById("confirmUnit").textContent = "distinct object" + (objects.length === 1 ? "" : "s") + " will be analysed";
   document.getElementById("confirmLede").textContent = fresh
-    ? fresh + " new — the algorithm will run for these, which can take a few minutes each. Objects already analysed are reused as they are."
+    ? fresh + " to analyse — the algorithm will run for these, which can take a few minutes each. For objects analysed before, only their new images are analysed; their existing results and reviews are kept."
     : "All of these were analysed before, so their existing results are reused and your reviews are kept.";
   document.getElementById("confirmError").textContent = "";
   const rows = document.getElementById("confirmRows");
   rows.innerHTML = "";
   for (const o of objects) {
+    const newImages = (o.new_count || 0) > 0;
+    const label = !o.already_processed ? "new"
+      : grows(o) ? o.new_count + " new image(s) — only these are analysed, existing results kept"
+      : newImages ? "already analysed — opens its results; " + o.new_count + " new image(s) await the owner's machine"
+      : "already analysed — reuse";
     const li = el("li", {}, el("span", { class: "name", text: o.name }),
-      el("span", { class: "s-state " + (o.already_processed ? "reused" : "queued"),
-        text: o.already_processed ? "already analysed — reuse" : "new" }));
+      el("span", { class: "s-state " + (o.already_processed && !grows(o) ? "reused" : "queued"), text: label }));
     if (o.already_processed) {
       const box = el("input", { type: "checkbox", id: "rerun-" + o.name });
       box.checked = setup.rerun.has(o.name);

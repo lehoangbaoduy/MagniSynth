@@ -10,3 +10,6 @@ tests
 plan
 deploy
 .playwright-mcp
+trash
+cache
+.sync

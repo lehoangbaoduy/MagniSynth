@@ -144,5 +144,6 @@ def hosted_run_violation(
         except (PathOutsideRootError, ValueError) as exc:
             return str(exc)
         if name not in processed:
-            return f"'{name}' has not been analysed yet; only already-analysed objects can be opened here"
+            return (f"'{name}' has not been analysed yet: it is awaiting analysis on the owner's machine. "
+                    "You can view its images (Open) but not its results.")
     return None

@@ -67,7 +67,21 @@ from magniprep.passphrase_gate import (
 from magniprep.object_paths import load_registry, sample_root
 from magniprep.pipeline import run_sample
 from magniprep.registration import RegistrationConfig
+from magniprep.decode_limiter import DecodeBusyError, DecodeLimiter
+from magniprep.file_lock import LockTimeoutError, output_write_lock
+from magniprep.maintenance import run_maintenance, start_maintenance
+from magniprep.object_actions import (
+    ActionContext, ObjectActionError, create_object, delete_image, delete_object, set_excluded, upload_image,
+)
+from magniprep.rate_limit import WriteBudget
+from magniprep.uploads import SpaceGuard
+from magniprep.image_header import ImageTooLargeError, UnreadableImageError, read_dimensions
+from magniprep.object_routes import annotate_browse_states, object_view, raw_image_path
+from magniprep.object_state import ObjectNotFoundError, object_status
+from magniprep.review_ui_object import OBJECT_CSS, OBJECT_HTML, OBJECT_JS
 from magniprep.review_ui_setup import SETUP_CSS, SETUP_HTML, SETUP_JS
+from magniprep.thumbnails import get_thumbnail
+from magniprep.upload_config import UploadConfig, ensure_outside_data_root
 from magniprep.run_manager import InvalidSelectionError, RunBusyError, RunManager
 from magniprep.review_actions import (
     AnchorRequest, ManualAnchorRequest, ManualPlacementRequest, apply_manual_anchor, preview_manual_anchor, reprocess_flagged_pairs,
@@ -89,6 +103,13 @@ MAX_REQUEST_WIDTH = 8192
 MAX_BODY_BYTES = 10_000
 PASSPHRASE_ENV_VAR = "MAGNIPREP_PASSPHRASE"  # hosted passphrase mode reads the secret from here
 JPEG_PARAMS = [cv2.IMWRITE_JPEG_QUALITY, 88]
+WRITE_LOCK_WAIT_SECONDS = 10
+# Every connection's socket times out after this long without data (headers included), so a
+# client stalling mid-request cannot hold a server thread forever (security review UP-3).
+REQUEST_TIMEOUT_SECONDS = 60
+UPLOAD_LOG_NAME = "upload_log.jsonl"
+# JSON mutation routes of the upload feature (upload_features_PRD §8); /api/upload streams separately.
+OBJECT_ROUTES = frozenset({"/api/object/create", "/api/object/delete", "/api/object/delete-image", "/api/object/exclude"})
 
 
 def _item_to_json_dict(item: ReviewItem) -> dict:
@@ -194,12 +215,25 @@ def make_handler(
     chain_config: ChainConfig | None = None,
     run_manager: RunManager | None = None,
     hosted: HostedConfig | None = None,
+    upload_config: UploadConfig | None = None,
+    cache_root: Path | None = None,
+    decode_limiter: DecodeLimiter | None = None,
+    trash_root: Path | None = None,
+    space_guard: SpaceGuard | None = None,
 ):
     output_root = Path(output_root)
     input_root = Path(input_root)
     decisions_path = Path(decisions_path)
+    upload_config = upload_config or UploadConfig()
+    cache_root = Path(cache_root) if cache_root is not None else output_root.parent / "cache"
+    trash_root = Path(trash_root) if trash_root is not None else output_root.parent / "trash"
+    decode_limiter = decode_limiter or DecodeLimiter(
+        upload_config.max_concurrent_decodes, upload_config.decode_wait_seconds,
+    )
+    audit_path = decisions_path.parent / UPLOAD_LOG_NAME
     run_manager = run_manager or RunManager(
         input_root, output_root, decisions_path.parent / "backups", config, registration_config, chain_config,
+        analyse_new_images=hosted is None,
     )
     # Read from run_manager (its own single source of truth), not
     # independently recomputed here -- a caller passing in a run_manager
@@ -207,6 +241,18 @@ def make_handler(
     # this handler's "already registered externally" checks silently read a
     # different file than the one run_manager.start() actually writes to.
     registry_path = run_manager.registry_path
+    # Object mutations always act on the data root itself (never a registry
+    # object outside it) and refuse objects the current analysis run is using.
+    action_ctx = ActionContext(
+        input_root=input_root, output_root=output_root, trash_root=trash_root, cache_root=cache_root,
+        audit_path=audit_path, config=upload_config, limiter=decode_limiter,
+        space=space_guard or SpaceGuard(upload_config.storage_reserve_bytes,
+                                        max_in_flight=upload_config.max_concurrent_uploads),
+        is_busy=lambda name: run_manager.is_busy(name),
+        # Hosted guests get a per-client hourly budget; the local operator is unlimited.
+        budget=(WriteBudget(upload_config.max_changes_per_hour, upload_config.max_upload_bytes_per_hour)
+                if hosted is not None else None),
+    )
     # Same defaults magniprep.cli's own batch entrypoint uses when no
     # explicit flags are passed -- reprocessing a pair should use the same
     # tunables the original run would have, absent any project mechanism
@@ -229,6 +275,15 @@ def make_handler(
     gate = hosted.gate if hosted is not None else None
 
     class ReviewHandler(BaseHTTPRequestHandler):
+        timeout = REQUEST_TIMEOUT_SECONDS
+
+        def _rate_key(self) -> str | None:
+            """Who a hosted write budget is charged to: the client address (guest names are
+            self-declared). None locally, which is never limited."""
+            if hosted is None:
+                return None
+            return client_key(self.headers, self.client_address[0], gate.client_ip_header if gate else None)
+
         def end_headers(self) -> None:
             if hosted is not None:
                 for name, value in HOSTED_RESPONSE_HEADERS:
@@ -280,20 +335,6 @@ def make_handler(
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_jpeg(self, img) -> None:
-            ok, buf = cv2.imencode(".jpg", img, JPEG_PARAMS)
-            if not ok:
-                self.send_error(500, "failed to encode image")
-                return
-            body = buf.tobytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "image/jpeg")
-            # A manual anchor rewrites a crop in place under the same URL.
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
         def _send_login_page(self) -> None:
             body = LOGIN_HTML.encode("utf-8")
             self.send_response(200)
@@ -334,11 +375,104 @@ def make_handler(
             if resolved is None or not resolved.is_file():
                 self.send_error(404)
                 return
-            img = cv2.imread(str(resolved), cv2.IMREAD_GRAYSCALE)
-            if img is None:
+            try:
+                # The limiter caps how MANY decodes run, not how big one is: refuse an
+                # absurd header before allocating anything for it.
+                read_dimensions(resolved, upload_config.max_upload_pixels)
+            except ImageTooLargeError:
+                self.send_error(413, "image is too large to display")
+                return
+            except UnreadableImageError:
                 self.send_error(404)
                 return
-            self._send_jpeg(img if width is None else _resize_for_display(img, width))
+            try:
+                # UP-NFR2: decode, resize AND encode inside the slot, so the full-size array
+                # is gone before the (possibly slow) socket write starts.
+                with decode_limiter.slot():
+                    body = self._encode_jpeg(resolved, width)
+            except DecodeBusyError as busy:
+                self._send_busy(busy)
+                return
+            if body is None:
+                self.send_error(404)
+                return
+            self._send_jpeg_bytes(body)
+
+        def _encode_jpeg(self, path: Path, width: int | None) -> bytes | None:
+            img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                return None
+            ok, buf = cv2.imencode(".jpg", img if width is None else _resize_for_display(img, width), JPEG_PARAMS)
+            return buf.tobytes() if ok else None
+
+        def _send_jpeg_bytes(self, body: bytes) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "no-cache")  # a manual anchor rewrites a crop in place
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_busy(self, busy: DecodeBusyError) -> None:
+            body = json.dumps({"error": str(busy)}).encode("utf-8")
+            self.send_response(503)
+            self.send_header("Retry-After", str(busy.retry_after_seconds))
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _object_root(self, name: str) -> Path:
+            """Hosted visitors only ever see the data root; locally an object
+            chosen from elsewhere on disk resolves through the registry."""
+            if hosted is not None:
+                return input_root
+            try:
+                return sample_root(input_root, name, registry_path)
+            except ValueError:  # e.g. a name that resolves to the data root itself
+                return input_root  # object_status then refuses it as not found
+
+        def _handle_object(self, query: dict) -> None:
+            name = query.get("name", [""])[0]
+            try:
+                view = object_view(self._object_root(name), output_root, name, audit_path)
+            except ObjectNotFoundError:
+                self._send_json({"error": f"no object named {name!r}"}, 404)
+                return
+            self._send_json(view)
+
+        def _handle_raw_image(self, query: dict) -> None:
+            name, path = query.get("object", [""])[0], query.get("path", [""])[0]
+            # Raw images come only as the cached thumbnail (the default) or the full image:
+            # arbitrary widths would be an uncached full decode per request (security review UP-2).
+            width = self._requested_width(query) if "width" in query or "full" in query else None
+            if width is None and query.get("full", [""])[0] != "1":
+                width = upload_config.thumbnail_long_side
+            if width == "bad":
+                self.send_error(400, "width must be an integer between %d and %d" % (MIN_REQUEST_WIDTH, MAX_REQUEST_WIDTH))
+                return
+            if width is not None and width > upload_config.thumbnail_long_side:
+                self.send_error(400, "raw images are served as a thumbnail (width <= %d) or full=1"
+                                % upload_config.thumbnail_long_side)
+                return
+            resolved = raw_image_path(self._object_root(name), output_root, name, path)
+            if resolved is None or width is None:
+                self._serve_resolved_image(resolved, query)
+                return
+            try:
+                data = get_thumbnail(cache_root, resolved, upload_config.thumbnail_long_side,
+                                     upload_config.thumbnail_jpeg_quality, decode_limiter,
+                                     max_pixels=upload_config.max_upload_pixels)
+            except DecodeBusyError as busy:
+                self._send_busy(busy)
+                return
+            except ImageTooLargeError:
+                self.send_error(413, "image is too large to display")
+                return
+            except (ValueError, OSError):
+                self.send_error(404)
+                return
+            self._send_jpeg_bytes(data)
 
         def _request_allowed(self, check_origin: bool = False) -> bool:
             """DNS-rebinding guard: only answer requests addressed to this
@@ -443,6 +577,10 @@ def make_handler(
                 self._send_json(self._queue_with_decisions(query.get("sample", [None])[0]))
             elif parsed.path == "/api/browse":
                 self._handle_browse(query)
+            elif parsed.path == "/api/object":
+                self._handle_object(query)
+            elif parsed.path == "/images/raw":
+                self._handle_raw_image(query)
             elif parsed.path == "/api/inspect":
                 self._handle_inspect(query)
             elif parsed.path == "/api/run/status":
@@ -495,7 +633,17 @@ def make_handler(
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, 400)
                 return
-            self._send_json(listing)
+            self._send_json(annotate_browse_states(listing, input_root, output_root))
+
+        def _with_new_count(self, report: dict) -> dict:
+            """An analysed object with new images is analysed again (incrementally,
+            UP-FR25) locally, so the confirm screen must not call it "reused"."""
+            if report.get("already_processed") and not report.get("external"):
+                try:
+                    report["new_count"] = object_status(input_root, output_root, report["name"]).new_count
+                except (ValueError, OSError):
+                    report["new_count"] = 0
+            return report
 
         def _handle_inspect(self, query: dict) -> None:
             rel = query.get("path", [None])[0]
@@ -507,7 +655,7 @@ def make_handler(
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, 400)
                 return
-            self._send_json(report)
+            self._send_json(self._with_new_count(report))
 
         def _handle_inspect_path(self) -> None:
             payload = self._read_json_body()
@@ -528,7 +676,7 @@ def make_handler(
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, 400)
                 return
-            self._send_json(report)
+            self._send_json(self._with_new_count(report))
 
         def _handle_run(self) -> None:
             payload = self._read_json_body()
@@ -546,7 +694,13 @@ def make_handler(
                 # Normalise to root-relative names so nothing client-shaped reaches the run.
                 objects = [relative_object_name(input_root, raw) for raw in objects]
             try:
-                self._send_json(run_manager.start(objects, rerun))
+                # Under the write lock, so an upload/delete/exclude that checked "not busy"
+                # can never interleave with this object becoming queued (UP-FR27).
+                with output_write_lock(output_root, timeout=WRITE_LOCK_WAIT_SECONDS):
+                    self._send_json(run_manager.start(objects, rerun))
+            except LockTimeoutError:
+                self._send_json({"error": "another change is in progress; try again in a moment"}, 503,
+                                {"Retry-After": str(int(WRITE_LOCK_WAIT_SECONDS))})
             except InvalidSelectionError as exc:
                 self._send_json({"error": str(exc), "reports": exc.reports}, 400)
             except ValueError as exc:
@@ -653,7 +807,11 @@ def make_handler(
                 self.send_error(404, "unknown pair_key")
                 return
             try:
-                preview = preview_manual_anchor(item, request, self._item_input_root(item))
+                with decode_limiter.slot():  # loads two full captures (UP-NFR2)
+                    preview = preview_manual_anchor(item, request, self._item_input_root(item))
+            except DecodeBusyError as busy:
+                self._send_busy(busy)
+                return
             except (ValueError, OSError, OverflowError) as e:
                 self.send_error(400, str(e))
                 return
@@ -684,12 +842,16 @@ def make_handler(
                 self.send_error(404, "unknown pair_key")
                 return
             try:
-                updated = apply_manual_anchor(
-                    item=item, request=request, input_root=self._item_input_root(item), output_root=output_root,
-                    decisions_path=decisions_path, run_id=_run_id("manual-anchor"),
-                    pipeline_version=config.pipeline_version, actor=actor,
-                    background_fill_value=config.background_fill_value,
-                )
+                with decode_limiter.slot():  # loads two full captures (UP-NFR2)
+                    updated = apply_manual_anchor(
+                        item=item, request=request, input_root=self._item_input_root(item), output_root=output_root,
+                        decisions_path=decisions_path, run_id=_run_id("manual-anchor"),
+                        pipeline_version=config.pipeline_version, actor=actor,
+                        background_fill_value=config.background_fill_value,
+                    )
+            except DecodeBusyError as busy:
+                self._send_busy(busy)
+                return
             except (ValueError, OSError, OverflowError) as e:
                 self.send_error(400, str(e))
                 return
@@ -718,11 +880,17 @@ def make_handler(
             if sample is not None and not isinstance(sample, str):
                 self._send_json({"error": "sample must be a string"}, 400)
                 return
-            outcomes = reprocess_flagged_pairs(
-                output_root=output_root, input_root=input_root, decisions_path=decisions_path,
-                config=config, registration_config=registration_config, chain_config=chain_config,
-                run_id=_run_id("reprocess"), sample=sample,
-            )
+            try:
+                # Loads every image of each flagged object; local-only (disabled when hosted).
+                with decode_limiter.slot():
+                    outcomes = reprocess_flagged_pairs(
+                        output_root=output_root, input_root=input_root, decisions_path=decisions_path,
+                        config=config, registration_config=registration_config, chain_config=chain_config,
+                        run_id=_run_id("reprocess"), sample=sample,
+                    )
+            except DecodeBusyError as busy:
+                self._send_busy(busy)
+                return
             auto_marked = 0
             for outcome in outcomes:
                 if outcome.error is not None:
@@ -791,22 +959,94 @@ def make_handler(
             if parsed.path == "/api/inspect-path":
                 self._handle_inspect_path()
                 return
+            if parsed.path == "/api/upload":
+                # Streams the body: must never queue behind write_lock (Fly idle timeout);
+                # the action takes the cross-process lock only for the final placement.
+                self._handle_upload(parse_qs(parsed.query))
+                return
+            if parsed.path in OBJECT_ROUTES:
+                self._handle_object_action(parsed.path)
+                return
             if parsed.path not in ("/api/review", "/api/manual-anchor", "/api/reprocess", "/api/reset"):
                 self.send_error(404)
                 return
             # Every POST route ends up reading-then-writing manifest.json
             # and/or decisions_path -- see write_lock's own comment above
             # for why this needs to serialize across all three, not just
-            # within one.
-            with write_lock:
-                if parsed.path == "/api/review":
-                    self._handle_review()
-                elif parsed.path == "/api/manual-anchor":
-                    self._handle_manual_anchor()
-                elif parsed.path == "/api/reset":
-                    self._handle_reset()
-                else:
-                    self._handle_reprocess()
+            # within one. The file lock extends that to other processes
+            # (CLI, refresh_layout, sync_apply; UP-NFR6).
+            try:
+                with write_lock, output_write_lock(output_root, timeout=WRITE_LOCK_WAIT_SECONDS):
+                    if parsed.path == "/api/review":
+                        self._handle_review()
+                    elif parsed.path == "/api/manual-anchor":
+                        self._handle_manual_anchor()
+                    elif parsed.path == "/api/reset":
+                        self._handle_reset()
+                    else:
+                        self._handle_reprocess()
+            except LockTimeoutError:
+                self._send_json({"error": "another change is in progress; try again in a moment"}, 503,
+                                {"Retry-After": str(int(WRITE_LOCK_WAIT_SECONDS))})
+
+        def _send_action_error(self, err: ObjectActionError) -> None:
+            extra = None
+            if err.status in (429, 503):
+                extra = {"Retry-After": str(err.retry_after_seconds or 5)}
+            self._send_json({"error": str(err)}, err.status, extra)
+
+        def _handle_upload(self, query: dict) -> None:
+            actor = self._write_actor()
+            if actor is None:
+                return
+            if not self.headers.get("Content-Type", "").startswith("application/octet-stream"):
+                self._send_json({"error": "uploads must be sent as application/octet-stream"}, 400)
+                return
+            arg = lambda key: query.get(key, [None])[0]  # noqa: E731
+            previous_timeout = self.connection.gettimeout()
+            self.connection.settimeout(upload_config.upload_read_timeout_seconds)  # UP-NFR3a
+            try:
+                result = upload_image(
+                    action_ctx, arg("object"), arg("level"), arg("role"), arg("filename") or "",
+                    self.rfile, self.headers.get("Content-Length"), actor, self._rate_key(),
+                )
+            except ObjectActionError as err:
+                self._send_action_error(err)
+                return
+            finally:
+                self.connection.settimeout(previous_timeout)
+            self._send_json(result, 201)
+
+        def _handle_object_action(self, path: str) -> None:
+            actor = self._write_actor()
+            if actor is None:
+                return
+            payload = self._read_json_body()
+            if payload is None:
+                return
+            name, target = payload.get("object", payload.get("name")), payload.get("path")
+            try:
+                if not isinstance(name, str):
+                    raise ObjectActionError(400, "an object name is required")
+                if path == "/api/object/create":
+                    self._send_json({"name": create_object(action_ctx, name, actor, self._rate_key())}, 201)
+                    return
+                if path == "/api/object/delete":
+                    delete_object(action_ctx, name, payload.get("confirm_name"), actor, self._rate_key())
+                    self._send_json({"ok": True})
+                    return
+                if not isinstance(target, str):
+                    raise ObjectActionError(400, "an image path is required")
+                if path == "/api/object/delete-image":
+                    delete_image(action_ctx, name, target, actor, self._rate_key())
+                    self._send_json({"ok": True})
+                    return
+                excluded = payload.get("excluded")
+                if not isinstance(excluded, bool):
+                    raise ObjectActionError(400, "excluded must be true or false")
+                self._send_json({"path": set_excluded(action_ctx, name, target, excluded, actor, self._rate_key())})
+            except ObjectActionError as err:
+                self._send_action_error(err)
 
     ReviewHandler.run_manager = run_manager
     return ReviewHandler
@@ -819,18 +1059,50 @@ def run_server(
     chain_config: ChainConfig | None = None,
     runner=run_sample,
     hosted: HostedConfig | None = None,
+    upload_config: UploadConfig | None = None,
+    cache_root: Path | None = None,
+    trash_root: Path | None = None,
 ) -> ThreadingHTTPServer:
     if hosted is not None:
         require_safe_bind(host, hosted)
+    upload_config = upload_config or UploadConfig()
+    # Side folders default to siblings of output/ and must never sit inside the data
+    # root, where discovery would treat their contents as objects (PRD §9.1).
+    cache_root = Path(cache_root) if cache_root is not None else Path(output_root).parent / "cache"
+    trash_root = Path(trash_root) if trash_root is not None else Path(output_root).parent / "trash"
+    ensure_outside_data_root(input_root, cache_root=cache_root, trash_root=trash_root)
+    limiter = DecodeLimiter(upload_config.max_concurrent_decodes, upload_config.decode_wait_seconds)
+    space_guard = SpaceGuard(upload_config.storage_reserve_bytes, max_in_flight=upload_config.max_concurrent_uploads)
     manager = RunManager(
         input_root, output_root, Path(decisions_path).parent / "backups",
-        config, registration_config, chain_config, runner=runner,
+        config, registration_config, chain_config, runner=runner, analyse_new_images=hosted is None,
     )
     handler_cls = make_handler(
-        output_root, input_root, decisions_path, config, registration_config, chain_config, run_manager=manager, hosted=hosted,
+        output_root, input_root, decisions_path, config, registration_config, chain_config, run_manager=manager,
+        hosted=hosted, upload_config=upload_config, cache_root=cache_root, decode_limiter=limiter,
+        trash_root=trash_root, space_guard=space_guard,
     )
     server = ThreadingHTTPServer((host, port), handler_cls)
     server.run_manager = manager
+    server.decode_limiter = limiter
+    server.space_guard = space_guard
+    server.cache_root, server.trash_root = cache_root, trash_root
+    # Trash purge, stale-upload sweep and thumbnail pruning: now (an auto-stopped
+    # machine may only ever run briefly) and then on the configured interval.
+    audit_path = Path(decisions_path).parent / UPLOAD_LOG_NAME
+    server.maintenance_stop = threading.Event()
+    start_maintenance(
+        lambda: run_maintenance(trash_root, cache_root, audit_path, upload_config, datetime.now(timezone.utc),
+                                output_root=output_root),
+        upload_config.maintenance_interval_seconds, server.maintenance_stop,
+    )
+    serve_shutdown = server.shutdown
+
+    def shutdown() -> None:
+        server.maintenance_stop.set()  # the housekeeping thread ends with the server
+        serve_shutdown()
+
+    server.shutdown = shutdown
     return server
 
 
@@ -2137,17 +2409,17 @@ def _splice_setup_flow(page: str) -> str:
     for name, needle in anchors.items():
         if page.count(needle) != 1:
             raise RuntimeError(f"review page anchor {name!r} not found exactly once")
-    page = page.replace(anchors["css"], SETUP_CSS + anchors["css"])
+    page = page.replace(anchors["css"], SETUP_CSS + OBJECT_CSS + anchors["css"])
     page = page.replace(
         anchors["head"],
-        SETUP_HTML + '<div id="screen-workspace" hidden>\n'
+        SETUP_HTML + OBJECT_HTML + '<div id="screen-workspace" hidden>\n'
         '<div class="workspace-bar"><h1>MagniSynth Crop Review</h1>'
         '<button class="s-btn" id="changeFolders" type="button">Change folders</button>'
         '<button class="s-btn" id="signOut" type="button">Sign out</button></div>\n'
         '<div class="tabs" id="objectTabs" role="tablist" aria-label="Objects"></div>',
     )
     page = page.replace(anchors["cards"], anchors["cards"] + "\n</div>")
-    return page.replace(anchors["boot"], SETUP_JS + WORKSPACE_JS + "startApp();\n</script>")
+    return page.replace(anchors["boot"], SETUP_JS + OBJECT_JS + WORKSPACE_JS + "startApp();\n</script>")
 
 
 _INDEX_HTML = _splice_setup_flow(_INDEX_HTML)
@@ -2185,6 +2457,14 @@ if __name__ == "__main__":
         help="Hosted mode: request header the proxy sets to the signed-in reviewer "
              "(e.g. Cf-Access-Authenticated-User-Email). Every decision is attributed to it.",
     )
+    parser.add_argument(
+        "--cache-root", default=None, metavar="DIR",
+        help="Thumbnail/upload-temp cache (default: a 'cache' sibling of output_root). Must be outside the data root.",
+    )
+    parser.add_argument(
+        "--trash-root", default=None, metavar="DIR",
+        help="Where deleted objects/images go (default: a 'trash' sibling of output_root). Must be outside the data root.",
+    )
     args = parser.parse_args()
     # The passphrase comes from the environment, never an argument (visible in `ps`).
     passphrase = os.environ.get(PASSPHRASE_ENV_VAR) if args.hosted_host else None
@@ -2203,7 +2483,7 @@ if __name__ == "__main__":
     try:
         server = run_server(
             output_root_path, Path(args.input_root), decisions_path_arg, host=args.bind, port=args.port,
-            hosted=hosted_config,
+            hosted=hosted_config, cache_root=args.cache_root, trash_root=args.trash_root,
         )
     except ValueError as exc:
         parser.error(str(exc))

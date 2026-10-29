@@ -9,3 +9,7 @@ output/
 magnification images/
 .playwright-mcp/
 
+# upload feature (upload_features_PRD §9.1): trash/cache live beside output/, sync snapshots are local-only
+trash/
+cache/
+.sync/

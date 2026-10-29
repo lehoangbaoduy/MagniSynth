@@ -21,6 +21,7 @@ were ignored.
 """
 from pathlib import Path
 
+from magniprep.image_header import read_dimensions
 from magniprep.discovery import (
     EXCLUSION_MARKER,
     SUPPORTED_EXTENSIONS,
@@ -351,13 +352,35 @@ def _tree(root_real: Path, folder: Path, levels: list[dict]) -> list[dict]:
     return _with_overflow(nodes, ROOT_TREE_LIMIT)
 
 
+def _resolution_problems(root: Path, sample: Sample | None) -> list[dict]:
+    """UP-FR16: chaining and crop sizes assume every level shares one sensor
+    resolution, so different sizes would yield silently wrong crops. Header-only
+    reads; excluded and unreadable images are ignored."""
+    if sample is None:
+        return []
+    sizes: dict[tuple[int, int], str] = {}
+    for level in sample.levels:
+        for image in level.images:
+            try:
+                sizes.setdefault(read_dimensions(Path(root) / image.relative_path), Path(image.relative_path).name)
+            except ValueError:
+                continue
+    if len(sizes) <= 1:
+        return []
+    described = ", ".join(f"{w}x{h} ({name})" for (w, h), name in sorted(sizes.items()))
+    return [_problem(
+        "mixed_resolution", "error",
+        f"Images have different resolutions: {described}. Every magnification must be captured at the same size.",
+    )]
+
+
 def _build_report(root: Path, folder: Path, name: str, processed: frozenset[str]) -> dict:
     try:
         sample = discover_sample(root, folder)
     except OSError:  # unreadable folder: report it as having no usable levels
         sample = None
     levels = _level_summaries(sample)
-    problems = _problems(levels)
+    problems = _problems(levels) + _resolution_problems(root, sample)
     return {
         "name": name,
         "path": name,
