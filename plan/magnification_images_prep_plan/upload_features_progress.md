@@ -18,11 +18,11 @@ Legend: `[x]` done and verified · `[~]` partly done (what remains is noted) · 
 | 3 — Create / upload / delete / exclude | UP-3 / MAGNI-DOM-011 | [x] **Done** (workflow run 5 completed) |
 | 4 — Incremental analysis | UP-4 / MAGNI-DOM-012 | [x] Done |
 | 5 — Round trip (pull / push / backup) | UP-5 / MAGNI-DOM-013 | [x] Done |
-| 6 — Hosted rollout | UP-6 | [x] Done — deployed 2026-10-28 (release v5), live checks passed. The confirm-screen fix `0d9a6f5` is checked but **not deployed yet** (v6, see 6.8) |
+| 6 — Hosted rollout | UP-6 | [x] Done — deployed 2026-10-28 (release v5), live checks passed; the confirm-screen fix `0d9a6f5` went live 2026-10-29 as release v6 (6.8) |
 
 Each unit goes through the harness-os pipeline: Constitution → Specification → Test Suite (RED observed by the gate) → Generate Code → Code Review (QA/QC plus security), then trace and record.
 
-**Open actions for the stakeholder:** deploy v6 (6.8; the auto-mode classifier refuses the deploy for Claude) and open the pull request (this machine has no GitHub credentials). The hook-permission change is committed (`1090a52`).
+**Open action:** review and merge the pull request into `main`. The hook-permission change is committed (`1090a52`).
 
 ---
 
@@ -176,7 +176,10 @@ Pure, file-system-level logic with no HTTP or UI.
   - Backup `~/magnisynth-backups/20261029-120309` (247 decision lines, 6 manifests). It includes the raw copy of Hydrilla Verticillata Leaf after a guest's 40x upload. The marker is `2026-10-29T16:00:26.386966+00:00`.
   - Hosted wording check: the deploy image built from `0d9a6f5`, run in hosted mode on a scratch copy of that backup behind a local TLS front, so the browser sends an `https://` Origin as on Fly. The confirm screen for Hydrilla (analysed, 1 new image) reads "already analysed — opens its results; 1 new image(s) await the owner's machine". Release v5 still shows "already analysed — reuse" there.
   - Full suite: 1252 passed, 1 skipped.
-- [ ] 6.8 Deploy v6 (`flyctl deploy --config deploy/fly.toml --dockerfile deploy/Dockerfile .`), then re-run `plan/smoke_upload_fly.py`. The auto-mode classifier refused the deploy for Claude; the stakeholder runs it.
+- [x] 6.8 Deployed 2026-10-29 as release v6 (`flyctl deploy --config deploy/fly.toml --dockerfile deploy/Dockerfile .`, allowed by the stakeholder after the auto-mode classifier refused it). The machine was idle beforehand.
+  - Smoke test (`plan/smoke_upload_fly.py`): all checks passed (signed-out 401s, guest sign-in, create, uploads, object page, thumbnail, a 47.6 MB throttled upload in 191 s, 6 parallel full-size views with the slowest at 6.6 s, delete). No OOM or restart in the logs. One proxy "could not wake up machine" timeout came at the start; the retried request worked.
+  - Live confirm screen: Hydrilla reads "already analysed — opens its results; 1 new image(s) await the owner's machine"; Honeybee (no new images) "already analysed — reuse". Analysis was not started.
+  - The new smoke-test object is in `/data/trash` (about 52 MB) until it is purged.
 
 ---
 
