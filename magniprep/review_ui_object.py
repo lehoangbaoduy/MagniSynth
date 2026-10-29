@@ -345,7 +345,8 @@ async function openObject(name) {
   document.getElementById("objectError").textContent = "";
   document.getElementById("objectLevels").innerHTML = "";
   document.getElementById("objectTitle").textContent = name;
-  document.getElementById("objectBack").onclick = showSetup;
+  // Re-list the folders: creating, uploading or deleting here changes what Browse shows.
+  document.getElementById("objectBack").onclick = () => { showSetup(); if (setup.listing) browse(setup.listing.path); };
   const r = await fetchJson("/api/object?name=" + encodeURIComponent(name));
   if (!r.ok) {
     document.getElementById("objectError").textContent = (r.body && r.body.error) || "Could not open this object.";

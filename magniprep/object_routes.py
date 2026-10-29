@@ -7,17 +7,21 @@ to requests. A raw image is served only if it is one of the object's own
 discovered images -- the client names a path, but the server never opens a
 path it did not list itself.
 """
+import os
 from collections import defaultdict
 from pathlib import Path
 
+from magniprep.discovery import SUPPORTED_MAGNIFICATIONS
 from magniprep.folder_browser import inspect_folder
 from magniprep.image_header import read_dimensions
+from magniprep.object_names import level_folder_name
 from magniprep.object_state import ObjectImage, ObjectNotFoundError, list_image_paths, object_status
 from magniprep.upload_audit import AuditEntry, latest_uploads
 
 # /api/browse looks up each object's state (manifests + discovery, ~10 ms each);
 # past this many object folders in one listing the tags are skipped, not the listing.
 MAX_STATE_ANNOTATED_ENTRIES = 100
+_LEVEL_FOLDERS = frozenset(level_folder_name(m).casefold() for m in SUPPORTED_MAGNIFICATIONS)
 
 
 def _confined(root: Path, path: Path) -> Path | None:
@@ -81,11 +85,26 @@ def raw_image_path(input_root: Path, output_root: Path, name: str, path: str) ->
     return resolved if resolved is not None and resolved.is_file() else None
 
 
+def _object_in_progress(folder: Path, root: Path) -> bool:
+    """A new object with no images yet: a folder directly under the data root
+    (where objects are created and deleted) that is empty or holds only level
+    folders. Any file leaves it to discovery, which recognises a real start (an
+    overview), so a folder of documents never becomes a deletable object. Stops
+    at the first entry that disqualifies it."""
+    if folder.parent != root:
+        return False
+    try:
+        with os.scandir(folder) as entries:
+            return all(e.is_dir(follow_symlinks=False) and e.name.casefold() in _LEVEL_FOLDERS for e in entries)
+    except OSError:
+        return False
+
+
 def _object_name(entry: dict, root: Path) -> str | None:
-    if not entry.get("looks_like_object"):
-        return None
     target = Path(entry["path"]).resolve()
     if target == root or not target.is_relative_to(root):
+        return None
+    if not entry.get("looks_like_object") and not _object_in_progress(target, root):
         return None
     return target.relative_to(root).as_posix()
 

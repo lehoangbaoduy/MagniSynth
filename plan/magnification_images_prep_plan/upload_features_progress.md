@@ -484,6 +484,25 @@ On scratch copies of the live data (`~/magnisynth-backups/pre-phase6-…`). Afte
   - 3 tests in `tests/test_setup_endpoints.py`.
 - **Testing slip (no app defect):** a second scripted upload went to 10x because the form had reset its level after the first upload. The stray image was deleted through the UI, which also showed that a new image can be deleted from an analysed object.
 
+### Follow-up: open empty objects from Browse (spec MAGNI-DOM-014), 2026-10-29
+Reported on the live app: an empty new object had no **Open** button in Browse, and clicking its name browsed into it ("No sub-folders here"). The only way back to its page (and its **Delete object**) was creating it again.
+- **Cause:** Browse gave `object_name` (the Open button and the state tag) only to folders that `discover_sample` recognises. A folder with no overview yet does not qualify.
+- **Change:**
+  - `object_routes._object_name`: a folder directly under the data root that is empty, or holds only level folders (`5x images` … `40x images`, any case) and no files, is an openable object. Its state is `incomplete`, so Delete object applies. Discovery already recognises a folder holding an overview (or level folders with images). A folder with any file or other sub-folder stays a plain folder, as do nested folders, entries outside the data root and the data root itself. The scan stops at the first entry that disqualifies a folder.
+  - Browse: clicking a name with `object_name` opens the object, like Open; any other name still browses into the folder.
+  - Same flow: "← Back to folders" re-lists the current folder. Before, it showed the list from before the object page, so a just-created object was missing until a manual refresh.
+- **Pipeline:** spec `MAGNI-DOM-014` (id 9, depends on 009 and 010); workflow run 8; risk id 9: medium, `gated-path`. RED observed by the gate (4 failing), then GREEN; the back-button test was RED then GREEN as well.
+- **Code review** (code-reviewer): verdict WARNING, 1 HIGH, 2 MEDIUM, 2 LOW.
+
+  | Finding | Resolution |
+  |---|---|
+  | HIGH: the first rule ("no sub-folders but level folders") also matched files-only folders (e.g. `Notes/` of PDFs, which a guest could then delete) and nested empty folders (a page whose every action is 404) | Fixed test-first (RED 4 failing): top level only, and no files |
+  | MEDIUM: an unbounded directory scan per listed entry | `os.scandir`, stopping at the first disqualifying entry |
+  | MEDIUM: an object's name now opens it instead of browsing into it | Kept: the same target as its Open button; an object's sub-folders are level folders, with nothing to browse or Add |
+  | LOW: the page-script tests check source text | Kept; the behaviour was checked in a real browser, and an HTTP test deletes an empty object that Browse lists |
+  | LOW: Back does not await the re-list | Kept (harmless, same pattern as after a delete) |
+- **Verify:** 16 new tests; full suite **1268 passed, 1 skipped**. Browser on a scratch local app: create an empty object → back (listed at once, `incomplete`, Open) → click its name → object page → Delete object (two clicks) → gone from the list.
+
 ---
 
 ## Design decisions made during implementation
@@ -517,3 +536,4 @@ On scratch copies of the live data (`~/magnisynth-backups/pre-phase6-…`). Afte
 18. **Completeness is checked by the receiver, not the exit codes.** `flyctl`'s propagation of remote exit codes is not relied on: the push parses a `RESULT …` line, and every transfer must end with its object's end marker.
 19. **Keepalive instead of redeploying for every sync.** An HTTPS request every 20 s keeps an auto-stopping machine up during SSH transfers. The runbook's `auto_stop_machines = "off"` deploy remains the fallback for very large transfers.
 20. **Push replaces the object's whole `output/<object>/`,** not single files. Under the snapshot check the volume's copy is exactly what was pulled, so the local folder is a superset (pulled results plus appended analysis).
+21. **An empty top-level folder is an `incomplete` object** (MAGNI-DOM-014). Created objects live directly under the data root and start empty, so Browse must offer them for opening and deleting. A folder with any file is left to discovery, so a folder of documents never becomes deletable.

@@ -305,8 +305,10 @@ function renderBrowser() {
   if (!listing.entries.length) list.appendChild(el("li", { class: "s-empty", text: "No sub-folders here." }));
   for (const entry of listing.entries) {
     const added = setup.chosen.includes(entry.path);
+    // An object's name opens it, like its "Open" button: an empty new object has no
+    // sub-folders to browse into. Any other folder's name browses into it.
     const li = el("li", {},
-      el("button", { class: "s-link name", type: "button", text: entry.name, onclick: () => browse(entry.path) }));
+      el("button", { class: "s-link name", type: "button", text: entry.name, onclick: () => entry.object_name ? openObject(entry.object_name) : browse(entry.path) }));
     if (entry.looks_like_object) li.appendChild(el("span", { class: "s-tag object", text: "looks like an object" }));
     // The state tag (when present) already says whether results exist; showing both contradicted
     // itself ("already analysed" next to "new images awaiting analysis").
