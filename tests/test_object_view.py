@@ -4,6 +4,7 @@ import copy
 
 import cv2
 import numpy as np
+import pytest
 
 from magniprep.object_routes import annotate_browse_states, object_view, raw_image_path
 from magniprep.upload_audit import AuditEntry, append_audit
@@ -69,18 +70,18 @@ class TestRawImagePath:
 class TestAnnotateBrowseStates:
     def test_adds_state_and_name_to_object_entries_only_and_never_mutates(self, tmp_path):
         inp, out = _setup(tmp_path)
-        (inp / "Empty").mkdir()
+        (inp / "Group" / "Leaf").mkdir(parents=True)
         root = inp.resolve()
         listing = {"path": str(root), "entries": [
             {"name": "Obj", "path": str(root / "Obj"), "looks_like_object": True},
-            {"name": "Empty", "path": str(root / "Empty"), "looks_like_object": False},
+            {"name": "Group", "path": str(root / "Group"), "looks_like_object": False},
         ]}
         original = copy.deepcopy(listing)
         annotated = annotate_browse_states(listing, inp, out)
         assert listing == original
-        obj, empty = annotated["entries"]
+        obj, group = annotated["entries"]
         assert obj["state"] == "awaiting_analysis" and obj["object_name"] == "Obj"
-        assert "state" not in empty
+        assert "state" not in group and "object_name" not in group
 
     def test_entries_outside_the_root_get_no_state(self, tmp_path):
         inp, out = _setup(tmp_path)
@@ -89,6 +90,81 @@ class TestAnnotateBrowseStates:
             {"name": "Ext", "path": str(tmp_path / "elsewhere" / "Ext"), "looks_like_object": True},
         ]}
         assert "state" not in annotate_browse_states(listing, inp, out)["entries"][0]
+
+
+def _entry(root, name):
+    return {"name": name, "path": str(root / name), "looks_like_object": False}
+
+
+class TestObjectsInProgressAreOpenable:
+    """An empty new object, or one with only level folders so far, can be opened
+    (and so deleted) from Browse; a folder of other folders stays browsable."""
+
+    def test_an_empty_folder_is_an_incomplete_object(self, tmp_path):
+        inp, out = _setup(tmp_path)
+        (inp / "Fresh").mkdir()
+        root = inp.resolve()
+        (entry,) = annotate_browse_states({"entries": [_entry(root, "Fresh")]}, inp, out)["entries"]
+        assert entry["object_name"] == "Fresh" and entry["state"] == "incomplete"
+
+    def test_a_folder_with_only_level_folders_is_an_incomplete_object(self, tmp_path):
+        inp, out = _setup(tmp_path)
+        _image(inp / "Half" / "10x images" / "10x_1.bmp")
+        (inp / "Half" / "20x images").mkdir()
+        root = inp.resolve()
+        (entry,) = annotate_browse_states({"entries": [_entry(root, "Half")]}, inp, out)["entries"]
+        assert entry["object_name"] == "Half" and entry["state"] == "incomplete"
+
+    @pytest.mark.parametrize("sub", ["Leaf", "3x images", "10x images old"])
+    def test_a_folder_holding_any_other_folder_stays_a_plain_folder(self, tmp_path, sub):
+        inp, out = _setup(tmp_path)
+        (inp / "Group" / "10x images").mkdir(parents=True)
+        (inp / "Group" / sub).mkdir(parents=True, exist_ok=True)
+        root = inp.resolve()
+        (entry,) = annotate_browse_states({"entries": [_entry(root, "Group")]}, inp, out)["entries"]
+        assert "object_name" not in entry and "state" not in entry
+
+    @pytest.mark.parametrize("loose_file", ["notes.pdf", "photo.jpg", "5x.bmp"])
+    def test_a_folder_holding_any_file_is_left_to_discovery(self, tmp_path, loose_file):
+        # A folder of documents must never become a deletable "object"; one that really
+        # starts an object (its overview) is recognised by discovery instead.
+        inp, out = _setup(tmp_path)
+        (inp / "Notes" / "10x images").mkdir(parents=True)
+        (inp / "Notes" / loose_file).write_bytes(b"not decoded here")
+        root = inp.resolve()
+        (entry,) = annotate_browse_states({"entries": [_entry(root, "Notes")]}, inp, out)["entries"]
+        assert "object_name" not in entry
+
+    def test_a_nested_empty_folder_is_not_an_object(self, tmp_path):
+        # Objects are created (and deleted) directly under the data root only.
+        inp, out = _setup(tmp_path)
+        (inp / "Group" / "Leaf").mkdir(parents=True)
+        root = inp.resolve()
+        (entry,) = annotate_browse_states({"entries": [_entry(root / "Group", "Leaf")]}, inp, out)["entries"]
+        assert "object_name" not in entry
+
+    def test_a_symlinked_empty_folder_is_not_an_object(self, tmp_path):
+        inp, out = _setup(tmp_path)
+        (tmp_path / "real-empty").mkdir()
+        (inp / "Linked").symlink_to(tmp_path / "real-empty")
+        root = inp.resolve()
+        (entry,) = annotate_browse_states({"entries": [_entry(root, "Linked")]}, inp, out)["entries"]
+        assert "object_name" not in entry
+
+    def test_an_empty_folder_outside_the_root_is_not_an_object(self, tmp_path):
+        inp, out = _setup(tmp_path)
+        (tmp_path / "elsewhere" / "Fresh").mkdir(parents=True)
+        (entry,) = annotate_browse_states(
+            {"entries": [_entry(tmp_path / "elsewhere", "Fresh")]}, inp, out)["entries"]
+        assert "object_name" not in entry
+
+    def test_the_data_root_itself_is_never_an_object(self, tmp_path):
+        inp, out = _setup(tmp_path)
+        empty_root = tmp_path / "empty-root"
+        empty_root.mkdir()
+        listing = {"entries": [{**_entry(tmp_path, "empty-root"), "is_data_root": True}]}
+        (entry,) = annotate_browse_states(listing, empty_root, out)["entries"]
+        assert "object_name" not in entry
 
 
 class TestReviewFindingsUP2:

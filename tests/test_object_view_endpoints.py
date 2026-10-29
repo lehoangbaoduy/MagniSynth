@@ -72,6 +72,23 @@ class TestObjectRoute:
         assert "/" not in json.loads(body)["error"].split("named")[0]  # no server paths in the message
 
 
+class TestBrowseOpensObjectsInProgress:
+    def test_an_empty_new_object_is_listed_as_openable(self, srv, tmp_path):
+        (tmp_path / "input" / "Fresh").mkdir()
+        status, _, body = _request(srv.server_port, "/api/browse")
+        assert status == 200
+        entries = {entry["name"]: entry for entry in json.loads(body)["entries"]}
+        assert entries["Fresh"]["object_name"] == "Fresh" and entries["Fresh"]["state"] == "incomplete"
+        assert entries["Obj"]["object_name"] == "Obj"
+
+    def test_an_empty_new_object_listed_by_browse_can_be_deleted(self, srv, tmp_path):
+        (tmp_path / "input" / "Fresh").mkdir()
+        status, _, body = _request(srv.server_port, "/api/object/delete", method="POST",
+                                   body={"object": "Fresh", "confirm_name": "Fresh"})
+        assert status == 200, body
+        assert not (tmp_path / "input" / "Fresh").exists()
+
+
 class TestRawImageRoute:
     def test_thumbnail_is_jpeg_and_cached(self, srv, tmp_path):
         path = urllib.request.quote("Obj/10x images/10x_1.bmp")
@@ -161,6 +178,16 @@ class TestObjectPageMarkup:
     def test_object_screen_is_on_the_page(self):
         assert 'id="screen-object"' in _INDEX_HTML
         assert "openObject(" in _INDEX_HTML
+
+    def test_clicking_an_object_name_in_browse_opens_the_object(self):
+        # Same as its "Open" button; a plain folder's name still browses into it.
+        (name_button,) = re.findall(r'el\("button", \{ class: "s-link name"[^\n]*', _INDEX_HTML)
+        assert "entry.object_name ? openObject(entry.object_name) : browse(entry.path)" in name_button
+
+    def test_back_to_folders_refreshes_the_list(self):
+        # A new object, an upload or a delete changes the folder list behind the object page.
+        (back,) = re.findall(r'getElementById\("objectBack"\)\.onclick[^\n]*', OBJECT_JS)
+        assert "showSetup(); if (setup.listing) browse(setup.listing.path);" in back  # (no listing yet: showSetup lists the root)
 
     def test_object_script_never_injects_markup_from_server_data(self):
         # File and folder names are user-controlled once uploads exist: only textContent may render them.
