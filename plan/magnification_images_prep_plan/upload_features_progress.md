@@ -18,11 +18,11 @@ Legend: `[x]` done and verified · `[~]` partly done (what remains is noted) · 
 | 3 — Create / upload / delete / exclude | UP-3 / MAGNI-DOM-011 | [x] **Done** (workflow run 5 completed) |
 | 4 — Incremental analysis | UP-4 / MAGNI-DOM-012 | [x] Done |
 | 5 — Round trip (pull / push / backup) | UP-5 / MAGNI-DOM-013 | [x] Done |
-| 6 — Hosted rollout | UP-6 | [x] Done — deployed 2026-10-28 (release v5), live checks passed |
+| 6 — Hosted rollout | UP-6 | [x] Done — deployed 2026-10-28 (release v5), live checks passed. The confirm-screen fix `0d9a6f5` is checked but **not deployed yet** (v6, see 6.8) |
 
 Each unit goes through the harness-os pipeline: Constitution → Specification → Test Suite (RED observed by the gate) → Generate Code → Code Review (QA/QC plus security), then trace and record.
 
-**Open action for the stakeholder:** commit the staged hook-permission change (`.claude/hooks/*.sh` → mode 755). Until it is committed, a checkout or reset re-breaks the harness gate silently.
+**Open actions for the stakeholder:** deploy v6 (6.8; the auto-mode classifier refuses the deploy for Claude) and open the pull request (this machine has no GitHub credentials). The hook-permission change is committed (`1090a52`).
 
 ---
 
@@ -45,7 +45,7 @@ The feature is complete when **all** of the following are checked:
 - [x] 6. Incremental invariants (phase 4).
 - [x] 7. Free-space guard (phase 3).
 - [x] 8. Concurrency (phase 3).
-- [~] 9. Hosted create/upload: done locally in phase 3 (tests + Playwright); the live check is phase 6.
+- [x] 9. Hosted create/upload: done locally in phase 3 (tests + Playwright) and live in phase 6 (6.3).
 - [x] 10. Sync snapshot (phase 5).
 - [x] 11. UI / Playwright (phases 2, 3).
 - [x] 12. Trash purge (phases 1 + 3).
@@ -90,7 +90,7 @@ The feature is complete when **all** of the following are checked:
 - [x] **That snapshot is a backup** (stakeholder decision). Its raw images are a real copy, not a link. It is read-only (`chmod -R a-w`), with `SHA256SUMS` over 243 files. Real-data checks copy from it into the session scratchpad and never use it directly.
 - [x] Baseline recorded: **741 passed, 1 skipped** (the skip is `test_export_dataset`'s optional Hugging Face `datasets` import).
 - [x] Harness gate repaired with the stakeholder: database baseline reconciled, daemon mount recreated, hooks made executable.
-  - [ ] Hook mode change **committed** (stakeholder).
+  - [x] Hook mode change committed (`1090a52`, 2026-10-27).
 - Notes:
   - The live decisions log on Fly has 243 lines vs 213 in the git-tracked `reviews/review_decisions.jsonl` (left untouched).
   - There is an unexplained `/data/.image-cache/` on the Fly volume (2026-10-13; nothing in the code refers to it). Not touched; it won't collide with `/data/cache`.
@@ -157,7 +157,7 @@ Pure, file-system-level logic with no HTTP or UI.
 - [x] 5.3 Scripts: `plan/pull_uploads_fly.sh`, `plan/push_results_fly.sh`, `plan/backup_fly.sh` (+ shared `plan/fly_sync_common.sh`); `tests/test_sync_scripts.py` (stubbed `flyctl`). UP-FR35–40.
 - [x] 5.4 Runbook: `plan/hosting_runbook.md`. §0, §1, §3 (CLI warning, UP-FR33), §4 (raw backups, restore, purge), §5 (publication), new §6 (round trip, auto-stop keepalive).
 - [x] Verify: §11 items 10 and 13.
-- [ ] Live run against Fly: needs the phase 6 deploy first (the volume's image does not contain `sync_apply` yet) and the stakeholder's go-ahead.
+- [x] Live run against Fly: done after the phase 6 deploy (6.6: live pull and push through `sync_apply`).
 
 ## Phase 6 — Hosted rollout (Unit UP-6) — **requires stakeholder go-ahead**
 - [x] 0. Pre-deploy backup of the live `reviews/` + `output/` (read-only tar): `~/magnisynth-backups/pre-phase6-20261027-195703` (247 decision lines, 6 manifests, 452 MB). Raw images on the volume were unchanged (no uploads existed) and match the local copy.
@@ -171,7 +171,12 @@ Pure, file-system-level logic with no HTTP or UI.
   - **Decision: stay at 512 MB.**
 - [x] 6.6 First live raw-image backup (`plan/backup_fly.sh`): `reviews/` + `output/` arrived through the checked transfer. The smoke-test object (created and deleted) was skipped with the WARNING. The marker is set to `2026-10-28T00:19:12.077217+00:00`, at `~/magnisynth-backups/20261027-201948`.
   - A live `pull_uploads_fly.sh` ran the machine's `sync_apply status` (nothing to pull); `push_results_fly.sh` reported nothing to push.
-  - The smoke-test object stays in `/data/trash` until it is purged (about 48 MB; it can be removed sooner over SSH).
+  - The smoke-test object was later removed from `/data/trash` over SSH (51 MB freed); its change-log lines stay (append-only).
+- [x] 6.7 v6 preparation (2026-10-29):
+  - Backup `~/magnisynth-backups/20261029-120309` (247 decision lines, 6 manifests). It includes the raw copy of Hydrilla Verticillata Leaf after a guest's 40x upload. The marker is `2026-10-29T16:00:26.386966+00:00`.
+  - Hosted wording check: the deploy image built from `0d9a6f5`, run in hosted mode on a scratch copy of that backup behind a local TLS front, so the browser sends an `https://` Origin as on Fly. The confirm screen for Hydrilla (analysed, 1 new image) reads "already analysed — opens its results; 1 new image(s) await the owner's machine". Release v5 still shows "already analysed — reuse" there.
+  - Full suite: 1252 passed, 1 skipped.
+- [ ] 6.8 Deploy v6 (`flyctl deploy --config deploy/fly.toml --dockerfile deploy/Dockerfile .`), then re-run `plan/smoke_upload_fly.py`. The auto-mode classifier refused the deploy for Claude; the stakeholder runs it.
 
 ---
 
@@ -185,7 +190,7 @@ Status: **Done** (2026-10-27; workflow run 3 completed).
 **Harness infrastructure, resolved with the stakeholder.** Three independent faults stopped the gate from observing test runs:
 1. **Recreated harness database.** It had no MagniSynth config baseline; the stakeholder ran `bash ~/projects/harness_os/bin/harness reconcile-config ~/projects/MagniSynth`. The wrapper itself had lost its execute bit.
 2. **Empty projects mount in `harness_gate_daemon`.** `/workspaces` was an empty tmpfs, because the bind mount failed at container start. Fixed by `docker compose up -d --force-recreate --no-deps harness_gate_daemon`, run by the stakeholder; the auto-mode classifier refused it for Claude as a shared resource.
-3. **Hook scripts not executable.** `.claude/hooks/*.sh` were committed as mode `100644`, so Claude Code could not run `enforce-gate.sh`; hook errors are non-blocking, so this failed silently. A `chmod +x` by Claude was reverted by the now-active `post-bash-revert.sh` (correct anti-tamper behaviour). The stakeholder ran `chmod +x` and staged the files. **The mode change is staged, not yet committed** — commit it.
+3. **Hook scripts not executable.** `.claude/hooks/*.sh` were committed as mode `100644`, so Claude Code could not run `enforce-gate.sh`; hook errors are non-blocking, so this failed silently. A `chmod +x` by Claude was reverted by the now-active `post-bash-revert.sh` (correct anti-tamper behaviour). The stakeholder ran `chmod +x` and staged the files. The mode change was committed in `1090a52`.
 
 After those fixes the gate observed RED (6 collection errors) and advanced run 3 to *implement*.
 
