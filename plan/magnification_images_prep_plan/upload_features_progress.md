@@ -18,11 +18,11 @@ Legend: `[x]` done and verified · `[~]` partly done (what remains is noted) · 
 | 3 — Create / upload / delete / exclude | UP-3 / MAGNI-DOM-011 | [x] **Done** (workflow run 5 completed) |
 | 4 — Incremental analysis | UP-4 / MAGNI-DOM-012 | [x] Done |
 | 5 — Round trip (pull / push / backup) | UP-5 / MAGNI-DOM-013 | [x] Done |
-| 6 — Hosted rollout | UP-6 | [x] Done — deployed 2026-10-28 (release v5), live checks passed; the confirm-screen fix `0d9a6f5` went live 2026-10-29 as release v6 (6.8) |
+| 6 — Hosted rollout | UP-6 | [x] Done — deployed 2026-10-28 (release v5), live checks passed; the confirm-screen fix `0d9a6f5` went live 2026-10-29 as release v6 (6.8); the Browse follow-up (MAGNI-DOM-014) as release v7 the same day |
 
 Each unit goes through the harness-os pipeline: Constitution → Specification → Test Suite (RED observed by the gate) → Generate Code → Code Review (QA/QC plus security), then trace and record.
 
-**Open action:** review and merge the pull request into `main`. The hook-permission change is committed (`1090a52`).
+**Open actions:** none. PR #1 (the feature) and PR #2 (the Browse follow-up) are merged into `main`; the hook-permission change is committed (`1090a52`).
 
 ---
 
@@ -179,7 +179,7 @@ Pure, file-system-level logic with no HTTP or UI.
 - [x] 6.8 Deployed 2026-10-29 as release v6 (`flyctl deploy --config deploy/fly.toml --dockerfile deploy/Dockerfile .`, allowed by the stakeholder after the auto-mode classifier refused it). The machine was idle beforehand.
   - Smoke test (`plan/smoke_upload_fly.py`): all checks passed (signed-out 401s, guest sign-in, create, uploads, object page, thumbnail, a 47.6 MB throttled upload in 191 s, 6 parallel full-size views with the slowest at 6.6 s, delete). No OOM or restart in the logs. One proxy "could not wake up machine" timeout came at the start; the retried request worked.
   - Live confirm screen: Hydrilla reads "already analysed — opens its results; 1 new image(s) await the owner's machine"; Honeybee (no new images) "already analysed — reuse". Analysis was not started.
-  - The new smoke-test object is in `/data/trash` (about 52 MB) until it is purged.
+  - The smoke-test object was removed from `/data/trash` over SSH afterwards (51 MB).
 
 ---
 
@@ -502,6 +502,10 @@ Reported on the live app: an empty new object had no **Open** button in Browse, 
   | LOW: the page-script tests check source text | Kept; the behaviour was checked in a real browser, and an HTTP test deletes an empty object that Browse lists |
   | LOW: Back does not await the re-list | Kept (harmless, same pattern as after a delete) |
 - **Verify:** 16 new tests; full suite **1268 passed, 1 skipped**. Browser on a scratch local app: create an empty object → back (listed at once, `incomplete`, Open) → click its name → object page → Delete object (two clicks) → gone from the list.
+- **Shipped 2026-10-29:** PR #2 merged into `main` (merge commit `faca843`) and deployed as release v7 while the machine was idle.
+  - Live check (sign-in plus a read-only `/api/browse`): the empty object `test` that prompted the report is listed with `object_name` and state `incomplete`, so it shows Open; Honeybee (`analysed`) and Hydrilla (`new_images`) are unchanged.
+  - Smoke test (`plan/smoke_upload_fly.py`): all checks passed, including the 47.6 MB throttled upload (191 s) and 6 parallel full-size views (slowest 6.0 s).
+  - The smoke-test object was removed from `/data/trash` afterwards; the trash is empty and `/data` is at 19 % (7.6 GB free).
 
 ---
 
