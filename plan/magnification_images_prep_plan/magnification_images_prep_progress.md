@@ -884,3 +884,18 @@ Fly 2026-10-28 (release v5, volume 10 GB).
 - Progress, checklists, review findings and decisions: [upload_features_progress.md](upload_features_progress.md)
 - Operating it: [../hosting_runbook.md](../hosting_runbook.md) §3, §4 and §6
 
+
+---
+
+## Follow-on feature: MagniGAN, GAN magnification synthesis (started 2026-11-17)
+
+The model this pipeline was built to feed. A single-channel Real-ESRGAN learns low-mag →
+high-mag (×2 for 5x→10x and 10x→20x, direct ×4 for 5x→20x), pre-trained on public weights
+and CAMELYON17 histology, then fine-tuned on the human-accepted pairs exported from this
+pipeline. Trained on OSC; used from a local Generate page in the review app. Generated
+images never enter the data root. Built on branch `feature/gan` in eight phases.
+
+- Requirements: [../GAN_plan/gan_magnification_PRD.md](../GAN_plan/gan_magnification_PRD.md)
+- Process: [../GAN_plan/gan_master_prompt.md](../GAN_plan/gan_master_prompt.md)
+- Progress, checklists, review findings and decisions: [../GAN_plan/gan_progress.md](../GAN_plan/gan_progress.md)
+- Outside data and licences: [../GAN_plan/data_sources.md](../GAN_plan/data_sources.md)

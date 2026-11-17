@@ -13,3 +13,9 @@ deploy
 trash
 cache
 .sync
+generated
+models
+runs
+gan_data
+magnigan
+requirements-gan.txt

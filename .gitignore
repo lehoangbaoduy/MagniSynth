@@ -13,3 +13,9 @@ magnification images/
 trash/
 cache/
 .sync/
+
+# MagniGAN (plan/GAN_plan, GAN-FR40/57): generated images, installed models, local training runs and data
+generated/
+models/
+runs/
+gan_data/

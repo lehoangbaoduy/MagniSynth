@@ -1,0 +1,17 @@
+# GAN training, evaluation and generation (MagniGAN, plan/GAN_plan/gan_magnification_PRD.md).
+# Layered on top of the dev tooling; NOT used by the Fly Docker image (requirements.txt stays CPU-only
+# image tooling, GAN-NFR8). The review app works without these: its Generate page then reports
+# "Generation not installed" (GAN-FR49).
+#
+# Local (CPU, used for tests and the Generate page):
+#   uv pip install -r requirements-gan.txt --extra-index-url https://download.pytorch.org/whl/cpu
+# OSC (CUDA; see plan/GAN_plan/osc_runbook.md, which picks the wheel index matching the cluster's CUDA):
+#   pip install -r requirements-gan.txt --extra-index-url https://download.pytorch.org/whl/cu128
+# The '+cpu'/'+cu128' local version is chosen by the index, so the pins below carry no suffix.
+-r requirements-dev.txt
+torch==2.15.0
+torchvision==0.29.2
+# LPIPS perceptual metric (GAN-FR31); its backbone weights download on first use.
+lpips==0.1.4
+# Training curves (GAN-FR27); scalars are also written as CSV/JSONL, so this is optional at run time.
+tensorboard==2.21.0
