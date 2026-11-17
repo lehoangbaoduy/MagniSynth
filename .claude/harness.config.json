@@ -3,7 +3,8 @@
   "gatedGlobs": [
     "src/**/*.ts",
     "src/**/*.tsx",
-    "magniprep/**/*.py"
+    "magniprep/**/*.py",
+    "magnigan/**/*.py"
   ],
   "exemptGlobs": [
     "**/*.md",
