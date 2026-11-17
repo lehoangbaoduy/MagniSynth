@@ -15,7 +15,7 @@ Legend: `[x]` done and verified · `[~]` partly done (what remains is noted) · 
 |---|---|---|
 | 0 — Groundwork | GAN-0 (no gated code) | [~] In progress |
 | 1 — MagniSynth bundle | GAN-1 / MAGNI-DOM-015 | [x] **Done** (workflow run 14 completed; review approved, all MEDIUM fixed) |
-| 2 — Model core and baselines (CPU) | GAN-2 / MAGNI-DOM-016 | [ ] |
+| 2 — Model core and baselines (CPU) | GAN-2 / MAGNI-DOM-016 | [x] **Done** (workflow run 15; review approved, all MEDIUM fixed) |
 | 3 — Pre-training data | GAN-3 / MAGNI-DOM-017 | [ ] |
 | 4 — Training on OSC | GAN-4 / MAGNI-DOM-018 | [ ] code; OSC runs **(S)** |
 | 5 — Evaluation and report | GAN-5 / MAGNI-DOM-019 | [ ] code; real numbers need phase 4 runs **(S)** |
@@ -83,7 +83,11 @@ The feature is complete when **all** of the following are checked:
 | D2 | Alignment refinement starts from the human-reviewed placement (identity), not from phase correlation, and a correction is applied only if it raises the match score by `min_ncc_gain`. Otherwise the reviewed placement is kept. | First real-data run (2026-11-17 backup): affine ECC from a phase-correlation start wandered to shifts of 100–550 LR px and scales of 0.77–1.4 on 25/47 x2 and 36/45 x4 candidates, while the kept pairs' NCC did not improve (median 0.695 → 0.693). |
 | D3 | The score and the ECC input are a **band-pass** (Gaussian σ 4 minus σ 32, LR px) applied identically to LR and reduced HR. Refinement is **translation-only by default** (affine is opt-in, `motion = "affine"`). A correction beyond the limits (16 LR px, ±2% scale, 1°) is **declined**: the pair is judged on its reviewed placement, kept if that passes the structural floor `min_ncc_after = 0.3`, else rejected with the limit as the reason. | Probes on real pairs (scripts kept in the session scratchpad, not the repo). Blurred-intensity NCC rewarded big warps that matched illumination fall-off (e.g. 0.83 → 0.94 at 181 px). The (4, 32) band-pass separated good pairs (0.40–0.77 at identity) from mismatched ones (−0.06–0.25). The progress log already records a broad NCC plateau with a second peak ~100 px away (PROG:472), so a modest gain at a big shift is not evidence. One genuine 10–14 px residual (a manual anchor) motivated the 16 px limit. |
 | D4 | Two OpenCV 5.0 calls modify float32 inputs **in place**: `phaseCorrelate` (multiplies by the window) and `findTransformECC` (blurs template/input). `magnigan.align` always passes copies. | Found when the LR silently changed under refinement (12,268 pixels differed). The input-untouched test pins it. |
-| D6 | Validation is chosen **per transition**, and a training pair that shares any image above the specimen's lowest magnification with a validation pair moves to `Fold.dropped` (listed, never silently lost). | Review M2: `crop_box` positions are in each parent image's own pixels, and a 10x tile can be the HR of one pair and the LR of another. Cost on real data: in the x2 fold testing on Honeybee, Hydrilla's training side becomes 4 train / 2 val / 6 dropped. **Open question for the stakeholder** (see Open questions). |
+| D6 | Validation is chosen **per transition**, and a training pair that shares any image above the specimen's lowest magnification with a validation pair moves to `Fold.dropped` (listed, never silently lost). | Review M2: `crop_box` positions are in each parent image's own pixels, and a 10x tile can be the HR of one pair and the LR of another. Cost on real data: in the x2 fold testing on Honeybee, Hydrilla's training side becomes 4 train / 2 val / 6 dropped. Stakeholder confirmed "drop" on 2026-11-17. |
+| D7 | L0 weights are pinned trust-on-first-use. The first download that is a **loadable** checkpoint writes `gan_data/weights/weights.lock.json`; later uses must match it. The lock's URL must equal the registry URL. Redirects are HTTPS-only. | The official SHA-256s are not published with the release assets. Pinned on 2026-11-17: x2plus `49fafd45…6abb`, x4plus `4fa0d389…82f1`. |
+| D8 | RGB→gray adaptation: the input conv is summed over RGB (respecting pixel-unshuffle channel order `c*4+j`); the output conv uses BT.601 luma weights (and the pixel-shuffle order for SRVGG). The discriminator's first conv is summed. | It gives exact parity with the RGB model's luminance on gray input (tests). The official checkpoints load strictly after adaptation. |
+| D9 | Tiling: evenly spaced tile starts (every overlap ≥ the configured one), centred complementary cosine blend zones, crop origins snapped to the model's unshuffle grid, `overlap ≤ tile/3`. Defaults: tile 192, overlap 24, context 16 LR px. | A flush-only last tile produced overlaps of almost a whole tile; odd crop origins put the x2 model on a different 2×2 phase (review M1: up to 255 grey levels of difference). |
+| D10 | A model card's `fold` decides where it is scored: `none` (L0) on every fold, `test=X` only on X's held-out specimen. | Review M5: a model trained for `test=A` has seen B's pairs. |
 | D5 | The full suite takes ~128 s, over the gate's 120 s cap for its own re-run of a bare `pytest`. Units therefore run their **module** tests bare (gate-observed), and the full suite runs via `.venv/bin/python -m pytest` for verification. | The gate would otherwise record a spurious RED (exit 124) on every full run (documented imprecision, enforce-gate.sh). |
 
 ---
@@ -177,10 +181,50 @@ Files:
 - `magnigan/evaluate.py` (baseline mode)
 - Tests: `tests/test_gan_models.py`, `tests/test_gan_weights.py`, `tests/test_gan_tiling.py`, `tests/test_gan_metrics.py`, `tests/test_gan_model_card.py`
 
+Additional file: `magnigan/l0.py` (installs a public checkpoint as a gray model with a card; `python -m magnigan.l0`).
+
 Acceptance (PRD §12):
-- [ ] Adapter parity test.
-- [ ] Seam-free tiling test.
-- [ ] First baseline report (methods 1–3) on our pairs.
+- [x] Adapter parity test: exact luminance parity for RRDBNet x2/x4, SRVGG x2/x4 and the discriminator; real checkpoints load strictly.
+- [x] Seam-free tiling test: tiled output equals whole-image output (≤ 1 grey level) for x2, x4 and SRVGG, including at an odd crop origin with a strongly non-linear model; blend weights sum to 1 for every tile ≤ 24, overlap ≤ tile/3 and length < 90.
+- [x] First baseline report (methods 1–3) on our pairs.
+
+**First baseline report** (real bundles, scratch copy; held-out specimen only; 4 patches per pair; PSNR/SSIM with ±2 px tolerance; per-pair intensity maps not applied yet — Phase 5 reports both):
+
+| Fold (test =) | Transition | Pairs | Bicubic PSNR / SSIM | Lanczos PSNR / SSIM | L0 PSNR / SSIM |
+|---|---|---|---|---|---|
+| Honeybee | 10x→20x | 16 | 23.88 / 0.446 | 23.88 / 0.445 | **25.01 / 0.525** |
+| Honeybee | 5x→10x (small n) | 3 | 18.58 / 0.500 | 18.58 / 0.500 | 18.58 / **0.563** |
+| Hydrilla | 10x→20x | 9 | 20.02 / 0.166 | 19.99 / 0.164 | **22.39 / 0.257** |
+| Hydrilla | 5x→10x (small n) | 3 | 16.16 / 0.129 | 16.12 / 0.126 | 15.77 / **0.153** |
+| Honeybee | 5x→20x (x4) | 17 | 19.69 / 0.442 | 19.69 / 0.441 | 19.67 / **0.455** |
+| Hydrilla | 5x→20x (x4) | 7 | **17.54 / 0.165** | 17.47 / 0.160 | 17.14 / 0.123 |
+
+L0 (public weights, no training) clearly beats the classical baselines on x2 10x→20x. It is roughly level on x4 and worse for Hydrilla x4: the domain gap that layers L1 and FT are meant to close. Runtime: the x2 evaluation took 4 m 45 s on 8 CPU cores; x4 was similar.
+
+**Pipeline:**
+- Spec `MAGNI-DOM-016` (id 56), workflow run 15, risk medium.
+- RED was observed by the gate before each module and before the review fixes.
+- Decisions 228 (implement), review recorded.
+
+**Code review** (`ecc:code-reviewer`): **APPROVE with changes; 0 CRITICAL, 0 HIGH, 8 MEDIUM, 8 LOW.** The safety paths were confirmed: one `torch.load`, with `weights_only=True`; hash checked before unpickling; containment. Fixed test-first:
+- **M1, tile grid phase:** crop origins snap to the model's unshuffle grid (D9).
+- **M2, blend bound:** `overlap ≤ tile/3`, with an exhaustive test.
+- **M3, malformed cards:** a non-dict arch or an unreadable card is skipped, not a crash.
+- **M4, hash then load:** the same bytes are hashed and loaded.
+- **M5, fold-aware scoring:** D10.
+- **M6, wrong-scale model:** refused up front.
+- **M7, memory:** float32 accumulator and in-place conversion (~315 MB for a 10240×7680 output, documented).
+- **M8, downloads:** HTTPS-only redirects, a non-loadable download is never pinned, and the lock URL must match (D7).
+- **L1, L2, L4–L7:** fixed.
+
+**Accepted, with reasons:**
+- **L3:** the SSIM border bias is identical for every method, so comparisons stay fair.
+- **LPIPS:** its internal `torch.load` is safe on the pinned torch 2.15.
+- **L8:** a documentation note only.
+
+**Tests:** phase **109 passed, 1 skipped** (the LPIPS network test); full suite **1463 passed, 2 skipped**; a clean venv **without PyTorch 1370 passed, 9 skipped** (optional dependency intact); bandit clean.
+
+
 
 ## Phase 3 — Pre-training data (MAGNI-DOM-017)
 
@@ -252,10 +296,14 @@ Acceptance (PRD §12):
 ---
 
 ## Open questions for the stakeholder
-1. **D6 trade-off.** Should training pairs that share an image with a validation pair be dropped (current, leak-safe; costs Hydrilla half its x2 training pairs in one fold), or kept, accepting that the checkpoint-selection score is somewhat optimistic? The held-out-specimen test is unaffected either way.
-2. **Re-review of accepted pairs.** 16 (x2) and 21 (x4) human-accepted pairs fail the structural check. Re-reviewing them in the app could add training pairs. Their keys are in each bundle's `stats.json`.
+*(none open)*
+
+### Answered
+1. **D6 trade-off** (2026-11-17): **drop** training pairs that share an image with a validation pair (leak-safe). This is the current behaviour; no change.
+2. **Accepted pairs that fail the structural check** (2026-11-17): **exclude** them (16 x2, 21 x4; listed in each bundle's `stats.json`). This is the current behaviour; no change.
 
 ## Log
 - **2026-11-17.** PRD approved, master prompt adapted (`gan_master_prompt.md`), branch created, baseline recorded, D1 found while reading `export_dataset`.
 - **2026-11-17.** Phase 0 committed. The stakeholder ran `harness reconcile-config` after `magnigan/**/*.py` was gated.
 - **2026-11-17.** Phase 1 built and reviewed. Real-data checks drove D2, D3 and D4; the review drove D6 and the M1–M4 fixes.
+- **2026-11-17.** The stakeholder confirmed D6 (drop) and the exclusion of structurally failing accepts. Phase 2 built, reviewed and fixed. Public weights pinned (D7); first baseline report recorded.
