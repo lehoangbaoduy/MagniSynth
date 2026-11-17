@@ -93,7 +93,7 @@ Steps:
 - [x] 0.5 `.gitignore`: `generated/`, `models/`, `runs/`, `gan_data/`. `.dockerignore`: the same plus `magnigan` and `requirements-gan.txt`, so the Fly image never contains GAN code (the app then shows "Generation not installed", GAN-FR49/50). `tests/test_deploy_config.py` + `tests/test_sync_scripts.py` still pass (17).
 - [x] 0.6 `plan/GAN_plan/data_sources.md`: Real-ESRGAN **BSD-3-Clause** and CAMELYON17 **CC0** are allowed in the published recipe. RealSR has **no licence stated** and DRealSR's repo returned 404, so L2 is opt-in and unpublished (`enable_l2 = false`). Rivenson's figshare page refused automated access (403). **(S)** Open it in a browser if you want that data checked.
 - [~] 0.7 `plan/GAN_plan/osc/settings.sh` (account PJS0401, `CLUSTER=cardinal|ascend`, paths, batch defaults, signal lead time) and `plan/GAN_plan/osc/env_setup.sh` (venv, versions, storage report and suggestion) are written. `bash -n` passes; both cluster settings and the unknown-cluster refusal were tested locally. **(S)** Run it on OSC and paste the output here. Module names and partitions are marked VERIFY.
-- [ ] 0.8 **(S)** Add `magnigan/**/*.py` to `gatedGlobs` in `.claude/harness.config.json`, then the stakeholder runs `harness reconcile-config ~/projects/MagniSynth`.
+- [x] 0.8 `magnigan/**/*.py` added to `gatedGlobs` in `.claude/harness.config.json`. While the checksum mismatched, the gate correctly refused every write. The stakeholder ran `harness reconcile-config` on 2026-11-17, and the change is committed separately.
 - [x] 0.9 Pointer added at the end of `magnification_images_prep_progress.md`.
 - [x] 0.10 Clean scratch venv from `requirements-dev.txt` only (torch absent): **1268 passed, 1 skipped**. Repeat in every phase that touches the app.
 
