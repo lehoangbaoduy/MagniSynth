@@ -215,3 +215,36 @@ class TestSafety:
         with pytest.raises(ValueError, match="license"):
             _export(release, license_id=blank)
         assert not release["dest"].exists()
+
+
+class TestDecisionFreshness:
+    """MagniGAN D1: a training bundle must tell a current accept from one
+    made on an earlier run of the pair (labels.collect_labels uses the same
+    reviewed_run_id == run_id rule), so the export carries both run ids."""
+
+    def test_rows_carry_run_ids_and_a_current_decision_is_not_stale(self, release):
+        _export(release)
+        row = _rows(release)["good.tif"]
+        assert row["run_id"] == "run1"
+        assert row["reviewed_run_id"] == "run1"
+        assert row["decision_stale"] is False
+
+    def test_a_decision_made_on_an_earlier_run_is_stale(self, release):
+        manifest = release["output"] / "Sample" / "5x_to_10x" / "manifest.json"
+        data = json.loads(manifest.read_text())
+        for record in data:
+            record["run_id"] = "run2"
+        manifest.write_text(json.dumps(data))
+        _export(release)
+        row = _rows(release)["good.tif"]
+        assert row["run_id"] == "run2" and row["reviewed_run_id"] == "run1"
+        assert row["decision_stale"] is True
+
+    def test_an_undecided_pair_has_no_reviewed_run_and_is_not_stale(self, release):
+        decisions = release["decisions"]
+        key = compute_pair_key("Sample", 5, 10, "Sample/10x/unrelated.tif")
+        kept = [line for line in decisions.read_text().splitlines() if json.loads(line)["pair_key"] != key]
+        decisions.write_text("\n".join(kept) + "\n")
+        _export(release)
+        row = _rows(release)["unrelated.tif"]
+        assert row["decision"] is None and row["reviewed_run_id"] is None and row["decision_stale"] is False

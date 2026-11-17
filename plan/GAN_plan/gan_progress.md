@@ -14,7 +14,7 @@ Legend: `[x]` done and verified · `[~]` partly done (what remains is noted) · 
 | Phase (PRD §12) | Unit / spec | Status |
 |---|---|---|
 | 0 — Groundwork | GAN-0 (no gated code) | [~] In progress |
-| 1 — MagniSynth bundle | GAN-1 / MAGNI-DOM-015 | [ ] |
+| 1 — MagniSynth bundle | GAN-1 / MAGNI-DOM-015 | [x] **Done** (workflow run 14 completed; review approved, all MEDIUM fixed) |
 | 2 — Model core and baselines (CPU) | GAN-2 / MAGNI-DOM-016 | [ ] |
 | 3 — Pre-training data | GAN-3 / MAGNI-DOM-017 | [ ] |
 | 4 — Training on OSC | GAN-4 / MAGNI-DOM-018 | [ ] code; OSC runs **(S)** |
@@ -80,6 +80,11 @@ The feature is complete when **all** of the following are checked:
 | # | Decision | Why |
 |---|---|---|
 | D1 | `export_dataset` rows gain `run_id`, `reviewed_run_id` and `decision_stale` (additive, backward-compatible). The bundle uses `decision_stale` for GAN-FR2. | The export did not carry what is needed to tell a stale accept from a current one. Re-reading manifests in `magnigan` would duplicate the join that GAN-FR1 says to build on. |
+| D2 | Alignment refinement starts from the human-reviewed placement (identity), not from phase correlation, and a correction is applied only if it raises the match score by `min_ncc_gain`. Otherwise the reviewed placement is kept. | First real-data run (2026-11-17 backup): affine ECC from a phase-correlation start wandered to shifts of 100–550 LR px and scales of 0.77–1.4 on 25/47 x2 and 36/45 x4 candidates, while the kept pairs' NCC did not improve (median 0.695 → 0.693). |
+| D3 | The score and the ECC input are a **band-pass** (Gaussian σ 4 minus σ 32, LR px) applied identically to LR and reduced HR. Refinement is **translation-only by default** (affine is opt-in, `motion = "affine"`). A correction beyond the limits (16 LR px, ±2% scale, 1°) is **declined**: the pair is judged on its reviewed placement, kept if that passes the structural floor `min_ncc_after = 0.3`, else rejected with the limit as the reason. | Probes on real pairs (scripts kept in the session scratchpad, not the repo). Blurred-intensity NCC rewarded big warps that matched illumination fall-off (e.g. 0.83 → 0.94 at 181 px). The (4, 32) band-pass separated good pairs (0.40–0.77 at identity) from mismatched ones (−0.06–0.25). The progress log already records a broad NCC plateau with a second peak ~100 px away (PROG:472), so a modest gain at a big shift is not evidence. One genuine 10–14 px residual (a manual anchor) motivated the 16 px limit. |
+| D4 | Two OpenCV 5.0 calls modify float32 inputs **in place**: `phaseCorrelate` (multiplies by the window) and `findTransformECC` (blurs template/input). `magnigan.align` always passes copies. | Found when the LR silently changed under refinement (12,268 pixels differed). The input-untouched test pins it. |
+| D6 | Validation is chosen **per transition**, and a training pair that shares any image above the specimen's lowest magnification with a validation pair moves to `Fold.dropped` (listed, never silently lost). | Review M2: `crop_box` positions are in each parent image's own pixels, and a 10x tile can be the HR of one pair and the LR of another. Cost on real data: in the x2 fold testing on Honeybee, Hydrilla's training side becomes 4 train / 2 val / 6 dropped. **Open question for the stakeholder** (see Open questions). |
+| D5 | The full suite takes ~128 s, over the gate's 120 s cap for its own re-run of a bare `pytest`. Units therefore run their **module** tests bare (gate-observed), and the full suite runs via `.venv/bin/python -m pytest` for verification. | The gate would otherwise record a spurious RED (exit 124) on every full run (documented imprecision, enforce-gate.sh). |
 
 ---
 
@@ -117,9 +122,47 @@ Files:
 Steps (tests first for each): GAN-FR1–8, E1–E3, E13, E14. Real-data check on a **scratch copy** of the 2026-11-17 backup.
 
 Acceptance (PRD §12):
-- [ ] Bundle built from the backup.
-- [ ] `stats.json` shows per-transition and per-specimen counts plus alignment residuals.
-- [ ] Leakage tests pass.
+- [x] Bundle built from the backup (scratch copy; export 143 pairs, 113 accepted).
+- [x] `stats.json` shows per-transition and per-specimen counts plus alignment residuals (every excluded pair carries its reason and alignment metrics).
+- [x] Leakage tests pass (`tests/test_gan_splits.py`, and `assert_no_leakage` runs on every fold inside `build_bundle`).
+
+**Real-data result (2026-11-17 backup, final D3 settings):**
+
+| Bundle | Pairs | By transition and specimen | Folds (train / val / test) |
+|---|---|---|---|
+| x2 | 31 | 10x→20x: Honeybee 16, Hydrilla 9; 5x→10x: Honeybee 3, Hydrilla 3 | test=Honeybee 4/2/19 (+6 dropped, D6); test=Hydrilla 10/4/12 (+5 dropped); final 14/6 (+11 dropped) |
+| x4 | 24 | 5x→20x: Honeybee 17, Hydrilla 7 | test=Honeybee 6/1/17; test=Hydrilla 14/3/7; final 20/4 (none dropped) |
+
+- Every kept pair has band-pass NCC ≥ 0.33. Every alignment-rejected pair has ≤ 0.25 at its reviewed placement.
+- x2: 11 pairs got a translation correction (max 13.3 LR px), and 20 kept their reviewed placement.
+- x4: 10 pairs got a correction, 14 kept identity, and 10 of those had an out-of-limit correction declined.
+- Build time: x2 1 m 44 s; x4 about the same. Size: x2 ~330 MB, x4 ~120 MB.
+- Warning raised: 5x→10x has only 6 pairs (E2).
+
+**Finding for the stakeholder:** 16 (x2) and 21 (x4) **human-accepted** pairs show essentially no structural agreement between crop and high-mag image (band-pass NCC −0.06 … 0.25). They are most likely wrong placements that looked plausible in the review overlay. They are excluded, and their keys and metrics are in each bundle's `stats.json`. Re-reviewing them in the app could recover training pairs.
+
+Edge cases covered: E1 (alignment rejection with reason and metrics), E2 (small-n warning), E3 (single-specimen transition: no folds, warning), E13 (third specimen adds a fold), E14 (`(20,40)` by config only).
+
+**Pipeline:**
+- Spec `MAGNI-DOM-015` (id 55), workflow run 14, risk medium (`gated-path`).
+- RED was observed by the gate before each module was written (and again before the D2, D3 and review fixes).
+- Decisions 206 (implement), 208 (review).
+
+**Code review** (`ecc:code-reviewer`, independent): **APPROVE with changes; 0 CRITICAL, 0 HIGH, 4 MEDIUM, 8 LOW.** Fixed test-first (RED observed, 18 failing):
+- **M1, crafted export.** A crafted `pair_key` or path could write or read outside the folders. Now `pair_key` must be 64-hex (`invalid_pair_key`), and paths are resolved and contained (`unsafe_path`).
+- **M2, validation frames and overlap.** Validation mixed coordinate frames across transitions and shared images with training. Fixed by D6.
+- **M3, config types.** The TOML now has type and range checks; a bare string `exclude_quality_flags` no longer silently splits into characters.
+- **M4, affine mode.** The limit check now runs per stage, so a declined affine stage never discards an in-limit translation.
+- **L1, L2, L4, L5.** Unknown scale refused; hashes taken from the decoded bytes and returned instead of mutating an argument; named constants; trivial wrapper removed. Weak tests are now pinned.
+
+**Not changed, with reasons:**
+- **L3:** the full-resolution float32 coverage arrays peak at ~78 MB, which is acceptable.
+- **L7:** a meanstd gain cap is not needed, because a near-flat HR fails the structural floor first.
+- **L8:** the rename window is a few microseconds; a stray `.tmp-*` after SIGKILL is harmless.
+
+**Security:** bandit clean (`magnigan/`, `export_dataset.py`); pip-audit clean (`requirements-gan.txt`, dev and runtime included).
+
+**Tests:** phase modules **101 passed, 1 skipped**; full suite **1354 passed, 1 skipped** (run via `python -m pytest`, D5). Files: align 234, bundle 280, config 165, splits 131, normalise 75 lines.
 
 ## Phase 2 — Model core and baselines, CPU (MAGNI-DOM-016)
 
@@ -208,5 +251,11 @@ Acceptance (PRD §12):
 
 ---
 
+## Open questions for the stakeholder
+1. **D6 trade-off.** Should training pairs that share an image with a validation pair be dropped (current, leak-safe; costs Hydrilla half its x2 training pairs in one fold), or kept, accepting that the checkpoint-selection score is somewhat optimistic? The held-out-specimen test is unaffected either way.
+2. **Re-review of accepted pairs.** 16 (x2) and 21 (x4) human-accepted pairs fail the structural check. Re-reviewing them in the app could add training pairs. Their keys are in each bundle's `stats.json`.
+
 ## Log
 - **2026-11-17.** PRD approved, master prompt adapted (`gan_master_prompt.md`), branch created, baseline recorded, D1 found while reading `export_dataset`.
+- **2026-11-17.** Phase 0 committed. The stakeholder ran `harness reconcile-config` after `magnigan/**/*.py` was gated.
+- **2026-11-17.** Phase 1 built and reviewed. Real-data checks drove D2, D3 and D4; the review drove D6 and the M1–M4 fixes.

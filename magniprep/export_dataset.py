@@ -113,6 +113,12 @@ def _build_row(
         "reviewed_at": decision.reviewed_at if decision else None,
         "correlation": None if correlation is None else round(correlation, 4),
         "quality_flag": flag,
+        # MagniGAN D1 (plan/GAN_plan/gan_progress.md): a decision made on an earlier run of
+        # this pair no longer describes the current crop -- the same reviewed_run_id == run_id
+        # rule labels.collect_labels applies -- so consumers can drop stale accepts.
+        "run_id": record.run_id,
+        "reviewed_run_id": decision.reviewed_run_id if decision else None,
+        "decision_stale": decision is not None and decision.reviewed_run_id != record.run_id,
     }
 
 
