@@ -35,7 +35,14 @@ from magniprep.passphrase_gate import (
 # /api/run stay available but are confined (see `hosted_run_violation` and
 # folder_browser.browse_within): they only ever look inside the data root, and
 # "run" can only open objects that already have results.
-HOSTED_DISABLED_PATHS = frozenset({"/api/inspect", "/api/reset", "/api/reprocess"})
+# The Generate page (GAN-FR50) is local-only too: the hosted app has no GPU, and generated
+# images must never reach collaborators as if they were captures.
+GENERATE_PATHS = frozenset({
+    "/api/generate/models", "/api/generate/import", "/api/generate/imports", "/api/generate/start",
+    "/api/generate/status", "/api/generate/cancel", "/api/generate/list", "/api/generate/download",
+    "/api/generate/delete", "/images/generated",
+})
+HOSTED_DISABLED_PATHS = frozenset({"/api/inspect", "/api/reset", "/api/reprocess"}) | GENERATE_PATHS
 
 # Added to every response in hosted mode: forbid framing (clickjacking) and
 # content sniffing, keep the sign-in secret out of Referer, and block plugins.

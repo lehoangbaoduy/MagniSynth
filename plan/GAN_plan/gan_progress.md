@@ -19,7 +19,7 @@ Legend: `[x]` done and verified · `[~]` partly done (what remains is noted) · 
 | 3 — Pre-training data | GAN-3 / MAGNI-DOM-017 | [x] **Done** locally (workflow run 16; review approved, all MEDIUM fixed); OSC shard build **(S)** |
 | 4 — Training on OSC | GAN-4 / MAGNI-DOM-018 | [~] Code, tests, OSC jobs and runbook **done and reviewed** (workflow run 17); OSC runs **(S)**; OSC settings VERIFY pending the stakeholder's `env_setup.sh` output |
 | 5 — Evaluation and report | GAN-5 / MAGNI-DOM-019 | [x] Code **done and reviewed** (workflow run 18); real GAN numbers and blind review need phase 4 runs and raters **(S)** |
-| 6 — Generate page | GAN-6 / MAGNI-DOM-020 | [ ] |
+| 6 — Generate page | GAN-6 / MAGNI-DOM-020 | [x] **Done** (workflow run 19; reviews approved, all findings fixed). The full model misses GAN-NFR3 on CPU (about 55 min per output); a fast model is needed **(S)** |
 | 7 — Final model | GAN-7 | [ ] **(S)** training run; demo after |
 
 Each unit with gated code goes through the harness-os pipeline:
@@ -96,6 +96,8 @@ The feature is complete when **all** of the following are checked:
 | D16 | One stage file serves x2 and x4: `--set scale=4` also sets `arch.scale`. Stage defaults (lr, steps, loss weights 1/1/0.1, EMA 0.999) follow Real-ESRGAN and are **starting points, not tuned**. | Avoids duplicated configs that drift apart. |
 | D17 | Perceptual criteria (LPIPS, FID/KID) are measured against the HR **mapped to the LR's exposure** (`lpips_norm`, FID reals), like `psnr_norm`. Raw-target PSNR/SSIM/LPIPS are still reported. FID/KID are withheld (None) below 20 patches per group (`--fid-min-patches`). | Exposure differs between captures (GAN-FR5); a normalised model cannot know the other capture's exposure, so a raw target would score brightness, not detail (review M1). A 2048-d covariance from a few patches is noise (review M2). |
 | D18 | The PRD's `magnigan.evaluate report` / `review-score` subcommands are separate modules: `python -m magnigan.report` and `python -m magnigan.review_kit build\|score`. The blind-review trial set depends only on the seed (all raters judge the same fields); each rater gets their own order and sides. Fields are the most textured of 8 random valid positions. The real patch is shown exposure-matched; no label is burned in. | Keeps `evaluate.py` small. A shared trial set is what Cohen's κ needs (R11). Empty background fields cannot be judged. Brightness or a label would give the answer away. |
+| D19 | The Generate page reads the camera frame (default 5120×3840, PRD §5.2) from the server, and the server re-checks every box: one definition of "one field of view". The comparison shows JPEG views at native resolution; downloads are lossless. Imports and generations keep their originals; deletes go to the shared trash. | The box the page draws must be the box the server accepts. Native-resolution views make zooming show the model's own pixels. |
+| D20 | Labels are ASCII ("GAN-generated - <model>"): OpenCV's Hershey fonts cannot draw "·". | Burned-in text must render identically everywhere. |
 | D5 | The full suite takes ~128 s, over the gate's 120 s cap for its own re-run of a bare `pytest`. Units therefore run their **module** tests bare (gate-observed), and the full suite runs via `.venv/bin/python -m pytest` for verification. | The gate would otherwise record a spurious RED (exit 124) on every full run (documented imprecision, enforce-gate.sh). |
 
 ---
@@ -369,22 +371,55 @@ Acceptance (PRD §12):
 ## Phase 6 — Generate page (MAGNI-DOM-020)
 
 Files:
-- `magniprep/generate_store.py`
-- `magniprep/generate_import.py`
-- `magniprep/generate_jobs.py`
-- `magniprep/generate_routes.py`
-- `magniprep/review_ui_generate.py`
-- `magniprep/review_app.py` (wiring, `--generated-root`, `--models-root`)
-- `magniprep/hosted.py` (disabled paths)
-- `magnigan/backend.py` (Generator interface, GAN-NFR7)
-- Tests: `tests/test_generate_store.py`, `tests/test_generate_import.py`, `tests/test_generate_jobs.py`, `tests/test_generate_endpoints.py`, `tests/test_generate_dast.py`, `tests/test_generate_fuzz.py`
+- `magniprep/generate_store.py`: the `generated/` tree, ids, atomic writes, trash, labelled downloads.
+- `magniprep/generate_import.py`: upload stack plus gray8 conversion with a warning.
+- `magniprep/generate_jobs.py`: one job at a time, progress/ETA, cancel.
+- `magniprep/generate_routes.py`: §8 logic without HTTP; lazy backend; 503 when not installed.
+- `magniprep/review_ui_generate.py`: the screen, the FOV box, the compare viewer, history.
+- `magniprep/review_app.py`: wiring, `--generated-root`, `--models-root`.
+- `magniprep/hosted.py`: `GENERATE_PATHS` is disabled in hosted mode.
+- `magnigan/backend.py`: `TorchBackend`, the Generator interface (GAN-NFR7).
+- Tests: `tests/test_generate_{store,import,jobs,routes,fuzz}.py`, `tests/test_review_app_generate.py` (HTTP, including hosted, 503 and Origin), `tests/test_gan_backend.py`.
+
+**Built:**
+- **Entry points:** a "Generate…" button on every object image below 40x, and "Generate from a file…" on the landing screen (upload; RGB/RGBA/16-bit converted with a visible warning, the original kept).
+- **Choosing:** the target and model are picked from the installed model cards ("x2 twice" is offered for ×4 when a ×2 model covers both hops). The FOV box is exactly frame/s, dragged or moved with the arrow keys, clamped, with x/y kept in sync; the server checks the same frame and refuses boxes outside the image.
+- **Running:** a background job with tiles, elapsed time, ETA and Cancel; a second start gets 409 with the running job id.
+- **Comparing:** input region, bicubic and GAN output side by side at native resolution, with synchronised zoom and pan; the GAN panel always carries a "GAN-generated · synthetic" badge.
+- **Downloads:** TIFF/PNG with a burned-in "GAN-generated - <model>" label by default, or a clean copy. Both embed the synthetic description (model, weights SHA-256, commit). The stored `output.tif`/`preview.png` are marked inside the file too. File names start with `GAN_`.
+- **History:** per object (and for imports): view, download, and delete to trash.
+- **Not built:** the optional real high-mag panel in the comparison (GAN-FR46 "optionally"). It needs the registration geometry of the object's pairs; left for later.
+
+**Measured (real, on the stakeholder-class 8-core CPU, WSL2):**
+- The full L0 Real-ESRGAN ×2 (RRDB, 23 blocks) runs at about **17 s per 192 px tile** (19 tiles in 331 s before a cancel; a 2-tile run took 38 s).
+- One 5120×3840 output is 192 tiles, so roughly **55 min**. This **misses GAN-NFR3's 5-minute target by about 10×**. Per the PRD, the fast model (SRVGGNetCompact) must become the default for local CPU use. No fast model has been trained yet; that is part of phase 4/7 on OSC (S). The fast target (≤ 1 min) is not measured yet.
+
+**Browser check (Playwright, scratch copy of one object, L0 model):**
+- Setup screen: box size, clamping and keyboard moves.
+- A real full-size job: progress and ETA; the 409 rule over HTTP; Cancel stopped it after the tile in flight.
+- A completed small-frame generation: three panels, the badge, synchronised zoom, downloads, history.
+- View from the object page; two-step delete to trash.
+- RGB import with the warning and the magnification read from the file name.
+- No console errors. The data root was unchanged afterwards (GAN-NFR1).
+
+**Review:** independent code review and security review, 0 CRITICAL/HIGH. All points were fixed test-first:
+- A broken PyTorch/CUDA install now counts as "not installed": the backend loads once under a lock and reports 503 with the reason.
+- A damaged `meta.json` gives a 500 with a message and can still be deleted.
+- Import conversion and the TIFF page count run inside the decode slot.
+- Job errors show a plain message (details go to the terminal); messages written for the page pass through.
+- A non-gray8 object image fails with a clear message, and the region is re-checked against the box.
+- Imports can be deleted. The frame is sent to the page. Stored outputs are marked synthetic. The listing order is stable (ms timestamps plus id).
+- UI: View always switches screen; polling uses a token so it cannot leak; the Start state is kept; pointercancel is handled.
+- Stale `.tmp` items are swept.
+
+**Tests:** full suite **1647 passed, 2 skipped**; no-torch **1498 passed, 16 skipped** (`magniprep.review_app` imports no `magnigan`/`torch`); bandit: no medium or high issues.
 
 Acceptance (PRD §12):
-- [ ] All §8 routes tested.
-- [ ] 503 when not installed.
-- [ ] Hosted refusal.
-- [ ] CPU timing measured against GAN-NFR3.
-- [ ] Playwright run.
+- [x] All §8 routes tested (service plus real HTTP).
+- [x] 503 when not installed (no backend, no models, or a broken install).
+- [x] Hosted refusal (403 on every generate path).
+- [x] CPU timing measured against GAN-NFR3: **missed** with the full model (about 55 min, target 5 min). Fast model pending (S, OSC).
+- [x] Playwright run.
 
 ## Phase 7 — Final model **(S)**
 - [ ] Final training run on all specimens with the chosen recipe; installed in `models/`.
@@ -407,3 +442,4 @@ Acceptance (PRD §12):
 - **2026-11-18.** Phase 3 built. The real calibration failure drove D13 (alignment-free calibration); real CAMELYON17 format and licence were verified at the source; review fixes M1–M7.
 - **2026-11-18.** Phase 4 built (training, OSC jobs, runbook); review H1 (post-ReLU VGG features) and M1–M8 fixed. OSC runs and `env_setup.sh` output are pending (S).
 - **2026-11-18.** Phase 5 built (evaluation, report, blind-review kit). The review's M1 (exposure-matched perceptual target) drove D17; D18 recorded.
+- **2026-11-18.** Phase 6 built (Generate page) and verified in a browser on a scratch copy. The CPU timing showed that the full model misses GAN-NFR3 by about 10×, so a fast model is needed. D19 and D20 recorded.

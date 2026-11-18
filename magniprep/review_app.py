@@ -42,6 +42,7 @@ Security posture (this module is what actually touches the network):
 import json
 import math
 import os
+import sys
 import threading
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -56,8 +57,11 @@ from magniprep.config import PipelineConfig
 from magniprep.folder_browser import (
     browse_any, browse_within, inspect_absolute_folder, inspect_folder, relative_object_name,
 )
+from magniprep.generate_import import ImportContext
+from magniprep.generate_routes import GenerateConfig, GenerateService, default_backend_loader
+from magniprep.generate_store import GenerateError, GeneratedStore
 from magniprep.hosted import (
-    HOSTED_DISABLED_PATHS, HOSTED_RESPONSE_HEADERS, HostedConfig, actor_from_headers, build_hosted_config,
+    GENERATE_PATHS, HOSTED_DISABLED_PATHS, HOSTED_RESPONSE_HEADERS, HostedConfig, actor_from_headers, build_hosted_config,
     LOOPBACK_BIND_HOSTS, host_is_allowed, hosted_run_violation, origin_is_allowed, require_safe_bind,
 )
 from magniprep.login_page import LOGIN_HTML
@@ -78,6 +82,7 @@ from magniprep.uploads import SpaceGuard
 from magniprep.image_header import ImageTooLargeError, UnreadableImageError, read_dimensions
 from magniprep.object_routes import annotate_browse_states, object_view, raw_image_path
 from magniprep.object_state import ObjectNotFoundError, object_status
+from magniprep.review_ui_generate import GENERATE_CSS, GENERATE_HTML, GENERATE_JS
 from magniprep.review_ui_object import OBJECT_CSS, OBJECT_HTML, OBJECT_JS
 from magniprep.review_ui_setup import SETUP_CSS, SETUP_HTML, SETUP_JS
 from magniprep.thumbnails import get_thumbnail
@@ -220,6 +225,11 @@ def make_handler(
     decode_limiter: DecodeLimiter | None = None,
     trash_root: Path | None = None,
     space_guard: SpaceGuard | None = None,
+    generate_service: GenerateService | None = None,
+    generated_root: Path | None = None,
+    models_root: Path | None = None,
+    generate_backend_loader=None,
+    generate_frame: tuple[int, int] | None = None,
 ):
     output_root = Path(output_root)
     input_root = Path(input_root)
@@ -258,6 +268,29 @@ def make_handler(
     # tunables the original run would have, absent any project mechanism
     # (out of scope here, YAGNI) for recalling which flags a specific past
     # run actually used.
+    def resolve_object_image(name: str, path: str) -> Path | None:
+        """An object's own listed image (same confinement as /images/raw), for the Generate page."""
+        root = input_root
+        if hosted is None:
+            try:
+                root = sample_root(input_root, name, registry_path)
+            except ValueError:
+                root = input_root
+        return raw_image_path(root, output_root, name, path)
+
+    if generate_service is None:
+        # GAN-FR40/49: the store sits beside output/ (outside the data root, checked in run_server);
+        # magnigan/PyTorch are imported only when a generate route is first used.
+        generate_service = GenerateService(
+            store=GeneratedStore(Path(generated_root) if generated_root else output_root.parent / "generated"),
+            backend_loader=generate_backend_loader or default_backend_loader(
+                Path(models_root) if models_root else output_root.parent / "models"),
+            resolve_object_image=resolve_object_image, trash_root=trash_root,
+            import_ctx=ImportContext(config=upload_config, limiter=decode_limiter, cache_root=cache_root,
+                                     space=action_ctx.space),
+            config=GenerateConfig(frame=tuple(generate_frame)) if generate_frame else GenerateConfig(),
+        )
+
     config = config or PipelineConfig()
     registration_config = registration_config or RegistrationConfig()
     chain_config = chain_config or ChainConfig()
@@ -611,6 +644,8 @@ def make_handler(
                 item = self._find_item(query.get("key", [None])[0])
                 resolved = _safe_resolve_relative(self._item_input_root(item), item.high_image) if item else None
                 self._serve_resolved_image(resolved, query)
+            elif parsed.path in GENERATE_PATHS:
+                self._handle_generate_get(parsed.path, query)
             elif parsed.path == "/images/low":
                 item = self._find_item(query.get("key", [None])[0])
                 resolved = (
@@ -964,6 +999,10 @@ def make_handler(
                 # the action takes the cross-process lock only for the final placement.
                 self._handle_upload(parse_qs(parsed.query))
                 return
+            if parsed.path in GENERATE_PATHS:
+                # Own store, own lock-free writes (never manifests/decisions): no write_lock.
+                self._handle_generate_post(parsed.path, parse_qs(parsed.query))
+                return
             if parsed.path in OBJECT_ROUTES:
                 self._handle_object_action(parsed.path)
                 return
@@ -988,6 +1027,82 @@ def make_handler(
             except LockTimeoutError:
                 self._send_json({"error": "another change is in progress; try again in a moment"}, 503,
                                 {"Retry-After": str(int(WRITE_LOCK_WAIT_SECONDS))})
+
+        # ---- Generate page (GAN-FR40-50, PRD §8) ----
+        def _send_generate_error(self, err: GenerateError) -> None:
+            self._send_json({"error": str(err), **(err.extra or {})}, err.status)
+
+        def _handle_generate_get(self, path: str, query: dict) -> None:
+            arg = lambda key: query.get(key, [None])[0]  # noqa: E731
+            try:
+                if path == "/api/generate/models":
+                    self._send_json({"models": generate_service.models(), "frame": generate_service.frame()})
+                elif path == "/api/generate/status":
+                    self._send_json(generate_service.status(arg("job_id")))
+                elif path == "/api/generate/list":
+                    self._send_json({"generations": generate_service.list_generations(arg("object"))})
+                elif path == "/api/generate/imports":
+                    self._send_json({"imports": generate_service.list_imports()})
+                elif path == "/images/generated":
+                    self._serve_resolved_image(generate_service.image_path(arg("id"), arg("kind")), query)
+                elif path == "/api/generate/download":
+                    body, name = generate_service.download(arg("id"), arg("format"), arg("clean"))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png" if name.endswith(".png") else "image/tiff")
+                    self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_error(405)
+            except GenerateError as err:
+                self._send_generate_error(err)
+            except DecodeBusyError as busy:
+                self._send_busy(busy)
+            except (OSError, ValueError) as exc:     # a damaged store file: answer, never drop the connection
+                print(f"[generate] {path} failed: {exc!r}", file=sys.stderr)
+                self._send_json({"error": "the generated store could not be read (details in the terminal)"}, 500)
+
+        def _handle_generate_post(self, path: str, query: dict) -> None:
+            if self._write_actor() is None:
+                return
+            try:
+                generate_service.require()
+                if path == "/api/generate/import":
+                    self._handle_generate_import(query)
+                    return
+                payload = self._read_json_body()
+                if payload is None:
+                    return
+                if path == "/api/generate/start":
+                    self._send_json({"job_id": generate_service.start(payload)}, 202)
+                elif path == "/api/generate/cancel":
+                    self._send_json(generate_service.cancel(payload.get("job_id")))
+                elif path == "/api/generate/delete":
+                    self._send_json(generate_service.delete(payload.get("id"), datetime.now(timezone.utc)))
+                else:
+                    self.send_error(405)
+            except GenerateError as err:
+                self._send_generate_error(err)
+            except DecodeBusyError as busy:
+                self._send_busy(busy)
+            except (OSError, ValueError) as exc:
+                print(f"[generate] {path} failed: {exc!r}", file=sys.stderr)
+                self._send_json({"error": "the generated store could not be written (details in the terminal)"}, 500)
+
+        def _handle_generate_import(self, query: dict) -> None:
+            if not self.headers.get("Content-Type", "").startswith("application/octet-stream"):
+                self._send_json({"error": "imports must be sent as application/octet-stream"}, 400)
+                return
+            arg = lambda key: query.get(key, [None])[0]  # noqa: E731
+            previous_timeout = self.connection.gettimeout()
+            self.connection.settimeout(upload_config.upload_read_timeout_seconds)
+            try:
+                result = generate_service.import_upload(arg("filename"), arg("mag"), self.rfile,
+                                                        self.headers.get("Content-Length"))
+            finally:
+                self.connection.settimeout(previous_timeout)
+            self._send_json(result, 201)
 
         def _send_action_error(self, err: ObjectActionError) -> None:
             extra = None
@@ -1049,6 +1164,7 @@ def make_handler(
                 self._send_action_error(err)
 
     ReviewHandler.run_manager = run_manager
+    ReviewHandler.generate_service = generate_service
     return ReviewHandler
 
 
@@ -1062,6 +1178,10 @@ def run_server(
     upload_config: UploadConfig | None = None,
     cache_root: Path | None = None,
     trash_root: Path | None = None,
+    generated_root: Path | None = None,
+    models_root: Path | None = None,
+    generate_backend_loader=None,
+    generate_frame: tuple[int, int] | None = None,
 ) -> ThreadingHTTPServer:
     if hosted is not None:
         require_safe_bind(host, hosted)
@@ -1070,7 +1190,9 @@ def run_server(
     # root, where discovery would treat their contents as objects (PRD §9.1).
     cache_root = Path(cache_root) if cache_root is not None else Path(output_root).parent / "cache"
     trash_root = Path(trash_root) if trash_root is not None else Path(output_root).parent / "trash"
-    ensure_outside_data_root(input_root, cache_root=cache_root, trash_root=trash_root)
+    generated_root = Path(generated_root) if generated_root is not None else Path(output_root).parent / "generated"
+    # GAN-FR40: generated images inside the data root would be discovered as real captures.
+    ensure_outside_data_root(input_root, cache_root=cache_root, trash_root=trash_root, generated_root=generated_root)
     limiter = DecodeLimiter(upload_config.max_concurrent_decodes, upload_config.decode_wait_seconds)
     space_guard = SpaceGuard(upload_config.storage_reserve_bytes, max_in_flight=upload_config.max_concurrent_uploads)
     manager = RunManager(
@@ -1080,9 +1202,11 @@ def run_server(
     handler_cls = make_handler(
         output_root, input_root, decisions_path, config, registration_config, chain_config, run_manager=manager,
         hosted=hosted, upload_config=upload_config, cache_root=cache_root, decode_limiter=limiter,
-        trash_root=trash_root, space_guard=space_guard,
+        trash_root=trash_root, space_guard=space_guard, generated_root=generated_root, models_root=models_root,
+        generate_backend_loader=generate_backend_loader, generate_frame=generate_frame,
     )
     server = ThreadingHTTPServer((host, port), handler_cls)
+    server.generate_service = handler_cls.generate_service
     server.run_manager = manager
     server.decode_limiter = limiter
     server.space_guard = space_guard
@@ -2409,17 +2533,17 @@ def _splice_setup_flow(page: str) -> str:
     for name, needle in anchors.items():
         if page.count(needle) != 1:
             raise RuntimeError(f"review page anchor {name!r} not found exactly once")
-    page = page.replace(anchors["css"], SETUP_CSS + OBJECT_CSS + anchors["css"])
+    page = page.replace(anchors["css"], SETUP_CSS + OBJECT_CSS + GENERATE_CSS + anchors["css"])
     page = page.replace(
         anchors["head"],
-        SETUP_HTML + OBJECT_HTML + '<div id="screen-workspace" hidden>\n'
+        SETUP_HTML + OBJECT_HTML + GENERATE_HTML + '<div id="screen-workspace" hidden>\n'
         '<div class="workspace-bar"><h1>MagniSynth Crop Review</h1>'
         '<button class="s-btn" id="changeFolders" type="button">Change folders</button>'
         '<button class="s-btn" id="signOut" type="button">Sign out</button></div>\n'
         '<div class="tabs" id="objectTabs" role="tablist" aria-label="Objects"></div>',
     )
     page = page.replace(anchors["cards"], anchors["cards"] + "\n</div>")
-    return page.replace(anchors["boot"], SETUP_JS + OBJECT_JS + WORKSPACE_JS + "startApp();\n</script>")
+    return page.replace(anchors["boot"], SETUP_JS + OBJECT_JS + GENERATE_JS + WORKSPACE_JS + "startApp();\n</script>")
 
 
 _INDEX_HTML = _splice_setup_flow(_INDEX_HTML)
@@ -2465,6 +2589,14 @@ if __name__ == "__main__":
         "--trash-root", default=None, metavar="DIR",
         help="Where deleted objects/images go (default: a 'trash' sibling of output_root). Must be outside the data root.",
     )
+    parser.add_argument(
+        "--generated-root", default=None, metavar="DIR",
+        help="Generate page store (default: a 'generated' sibling of output_root). Must be outside the data root.",
+    )
+    parser.add_argument(
+        "--models-root", default=None, metavar="DIR",
+        help="Installed GAN models, one folder per model_card.json (default: a 'models' sibling of output_root).",
+    )
     args = parser.parse_args()
     # The passphrase comes from the environment, never an argument (visible in `ps`).
     passphrase = os.environ.get(PASSPHRASE_ENV_VAR) if args.hosted_host else None
@@ -2484,6 +2616,7 @@ if __name__ == "__main__":
         server = run_server(
             output_root_path, Path(args.input_root), decisions_path_arg, host=args.bind, port=args.port,
             hosted=hosted_config, cache_root=args.cache_root, trash_root=args.trash_root,
+            generated_root=args.generated_root, models_root=args.models_root,
         )
     except ValueError as exc:
         parser.error(str(exc))

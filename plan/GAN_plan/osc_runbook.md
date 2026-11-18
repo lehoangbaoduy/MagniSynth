@@ -154,6 +154,18 @@ python -m magnigan.review_kit score kit_prof=prof.csv kit_r2=r2.csv --out review
 
 Copy `models/<id>/` (weights plus `model_card.json`) and the `eval_*` folders back to the local `models/` and the progress doc. A model is listed by the app only if its card's SHA-256 matches its weights.
 
+## 9. Use a model in the local app (Generate page)
+
+```bash
+pip install -r requirements-gan.txt                 # once, in the app's venv (CPU PyTorch is enough)
+python -m magniprep.review_app output "magnification images" --models-root models   # --generated-root defaults to generated/
+```
+
+- **Opening it:** open an object and press **Generate…** on an image, or use **Generate from a file…** on the first screen.
+- **Where things go:** generations are stored under `generated/`, outside the data root, and are never analysed.
+- **New models:** restart the app after copying a new model folder into `models/`.
+- **CPU speed:** the full model takes about 17 s per tile, roughly 55 min per 5120×3840 output (measured 2026-11-18). Prefer a fast (`srvgg`) model for local use.
+
 ## Troubleshooting
 - **"init model arch … differs":** the config's `arch` must match the model you initialise from. For ×4 use `--set scale=4`.
 - **A job stops resubmitting:** look for `not finished and not resubmitting` in `slurm-*.out`. Python failed (status ≠ 0) or `CHAIN_LEFT` reached 0. Fix the cause, then submit again; the run resumes.
