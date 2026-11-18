@@ -13,5 +13,8 @@ torch==2.15.0
 torchvision==0.29.2
 # LPIPS perceptual metric (GAN-FR31); its backbone weights download on first use.
 lpips==0.1.4
+# Tile-wise decoding of the CAMELYON17 JPEG-tiled BigTIFFs through tifffile (layer L1, GAN-FR10).
+# Pinned to a release >= 2 weeks old at adoption (2026-11-18); 2026.11.11 was too new to trust.
+imagecodecs==2026.10.10
 # Training curves (GAN-FR27); scalars are also written as CSV/JSONL, so this is optional at run time.
 tensorboard==2.21.0

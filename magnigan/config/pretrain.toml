@@ -1,0 +1,30 @@
+# MagniGAN layer L1 pre-training data: CAMELYON17 (CC0), plan/GAN_plan/data_sources.md.
+# Every key is explicit (GAN-NFR6); unknown keys are refused. Storage (GAN-FR59): slides are
+# downloaded, used and deleted one at a time; shards stay far below 150 GB with these caps
+# (40,000 patches x 256 x 256 gray ~= 2.6 GB uncompressed).
+
+source_url = "https://camelyon-dataset.s3.amazonaws.com/CAMELYON17"
+
+# Two slides from each of five patient ranges. The README says the data come from 5 centres
+# with 20 patients per centre; patients 000/020/040/060/080 are commonly read as one per
+# centre (verify against CAMELYON17/stages.csv). ~1.4-2.8 GB each, never more than one on disk.
+slides = [
+  "patient_000_node_0", "patient_000_node_1",
+  "patient_020_node_0", "patient_020_node_1",
+  "patient_040_node_0", "patient_040_node_1",
+  "patient_060_node_0", "patient_060_node_1",
+  "patient_080_node_0", "patient_080_node_1",
+]
+
+hr_downsample = 2               # level 0 is ~0.24 um/px; /2 gives ~0.48 um/px HR patches (D12, open)
+patch_size = 256                # HR side; x2 LR is 128, x4 LR is 64
+max_patches_per_slide = 4000
+max_total_patches = 40000
+tissue_max_gray = 220
+min_tissue_fraction = 0.5
+min_sharpness = 25.0
+patches_per_shard = 1000
+max_slide_bytes = 4000000000     # largest listed slide is ~2.8 GB
+min_free_bytes = 8000000000      # one slide + shards + margin must fit before each download
+max_shard_bytes_total = 150000000000
+seed = 0

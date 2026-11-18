@@ -16,7 +16,7 @@ Legend: `[x]` done and verified · `[~]` partly done (what remains is noted) · 
 | 0 — Groundwork | GAN-0 (no gated code) | [~] In progress |
 | 1 — MagniSynth bundle | GAN-1 / MAGNI-DOM-015 | [x] **Done** (workflow run 14 completed; review approved, all MEDIUM fixed) |
 | 2 — Model core and baselines (CPU) | GAN-2 / MAGNI-DOM-016 | [x] **Done** (workflow run 15; review approved, all MEDIUM fixed) |
-| 3 — Pre-training data | GAN-3 / MAGNI-DOM-017 | [ ] |
+| 3 — Pre-training data | GAN-3 / MAGNI-DOM-017 | [x] **Done** locally (workflow run 16; review approved, all MEDIUM fixed); OSC shard build **(S)** |
 | 4 — Training on OSC | GAN-4 / MAGNI-DOM-018 | [ ] code; OSC runs **(S)** |
 | 5 — Evaluation and report | GAN-5 / MAGNI-DOM-019 | [ ] code; real numbers need phase 4 runs **(S)** |
 | 6 — Generate page | GAN-6 / MAGNI-DOM-020 | [ ] |
@@ -88,6 +88,9 @@ The feature is complete when **all** of the following are checked:
 | D8 | RGB→gray adaptation: the input conv is summed over RGB (respecting pixel-unshuffle channel order `c*4+j`); the output conv uses BT.601 luma weights (and the pixel-shuffle order for SRVGG). The discriminator's first conv is summed. | It gives exact parity with the RGB model's luminance on gray input (tests). The official checkpoints load strictly after adaptation. |
 | D9 | Tiling: evenly spaced tile starts (every overlap ≥ the configured one), centred complementary cosine blend zones, crop origins snapped to the model's unshuffle grid, `overlap ≤ tile/3`. Defaults: tile 192, overlap 24, context 16 LR px. | A flush-only last tile produced overlaps of almost a whole tile; odd crop origins put the x2 model on a different 2×2 phase (review M1: up to 255 grey levels of difference). |
 | D10 | A model card's `fold` decides where it is scored: `none` (L0) on every fold, `test=X` only on X's held-out specimen. | Review M5: a model trained for `test=A` has seen B's pairs. |
+| D11 | Pre-training shards hold **HR patches only**; the LR is synthesised on the fly during training from the calibrated degradation. | Every epoch sees a fresh degradation, and storage is halved. |
+| D12 | CAMELYON17 patches are taken at level 0 reduced ×2 (~0.48 µm/px), 256 px. Default recipe: 10 slides (patients 000/020/040/060/080, nodes 0–1), ≤ 4000 patches per slide, ≤ 40,000 in total. The optional real-zoom layer L2 (RealSR/DRealSR) is **not implemented**. | The pixel size is a prior choice, not measured against our microscope (open; revisit if L1 does not help in the ablation). L2's licences are unclear and the published recipe excludes it (data_sources.md). |
+| D13 | Degradation calibration is **alignment-free**: σ and gain come from the radially averaged power-spectrum ratio P_LR/P_HR (Gaussian MTF fit); noise comes from Immerkær's estimator on the flattest quarter of LR pixels. | First real run (pixel-domain least squares) pinned σ at its 4 px limit for nearly every pair: it booked residual misregistration as blur. A shift changes only the phase, not the power spectrum (test: σ recovered under 2–5 px shifts). |
 | D5 | The full suite takes ~128 s, over the gate's 120 s cap for its own re-run of a bare `pytest`. Units therefore run their **module** tests bare (gate-observed), and the full suite runs via `.venv/bin/python -m pytest` for verification. | The gate would otherwise record a spurious RED (exit 124) on every full run (documented imprecision, enforce-gate.sh). |
 
 ---
@@ -238,9 +241,46 @@ Files:
 Local tests use synthetic stand-ins only; no CAMELYON17 download locally.
 
 Acceptance (PRD §12):
-- [ ] Calibration JSON.
-- [ ] **(S)** Sharded L1 set on OSC.
-- [ ] Visual check of synthetic LR vs real LR in the report.
+- [x] **Calibration JSON:** `python -m magnigan.degrade calibrate BUNDLE OUT.json --fold <name|final>`, leakage-checked. Real backup, final fold:
+
+  | Transition | Pairs | σ (LR px, q10 / q50 / q90) | Noise (grey levels, q10 / q50 / q90) |
+  |---|---|---|---|
+  | 10x→20x | 15 | 0.51 / 0.68 / 0.71 | 1.37 / 1.50 / 5.45 |
+  | 5x→10x | 5 | 0.21 / 0.64 / 0.70 | 1.12 / 1.20 / 8.38 |
+  | 5x→20x | 24 | 0.02 / 0.73 / 0.78 | 1.07 / 1.29 / 8.82 |
+
+  Calibration took 22 s (x2) and 8 s (x4).
+- [ ] **(S)** Sharded L1 set on OSC: `python -m magnigan.pretrain_data build $GAN_DATA/l1_shards`.
+- [x] **Visual and quantitative check:** `python -m magnigan.degrade preview`, using each pair's own fitted parameters. The synthetic LR beats plain area reduction in **11/12** pairs on spectrum log-RMSE (0.06–0.28 vs 0.40–0.94) and in **11/12** on NCC. The exception is x4 `034d099d`, a weak pair (NCC 0.59).
+
+**Real-format check without a local multi-GB download:**
+- A real slide (`patient_001_node_1`) was opened through an HTTP range-reading file object (scratch script).
+- Level 0 is 210,579 × 94,968 RGB, JPEG, 512 px tiles, photometric RGB.
+- The production tile path decoded tissue tiles with correct H&E colours; 85 MB was fetched.
+- CAMELYON17 `license.txt` read at the source says CC0. `checksums.md5` covers 1000 slides.
+
+**Pipeline:**
+- Spec `MAGNI-DOM-017` (id 58), workflow run 16, risk medium.
+- RED was observed before each module, before D13 and before the review fixes.
+- Implement decision 252; review recorded.
+- The gate daemon's project mount came up empty after a restart (the same WSL fault as before). The stakeholder recreated `harness_gate_daemon` from `~/projects/harness_os/db`.
+
+**Code review** (`ecc:code-reviewer`): **APPROVE with changes; 0 CRITICAL, 0 HIGH, 7 MEDIUM, 7 LOW.** The calibration maths (Hann normalisation, MTF fit, Immerkær constant), tile indexing, leakage guard and shard safety were verified. Fixed test-first:
+- **M1, failing slide:** recorded as rejected with its reason; the build continues.
+- **M2, rejected slides:** skipped on rerun unless `--retry-rejected`; a success clears the rejection.
+- **M3, changed settings on resume:** a resume with changed patch-defining settings is refused.
+- **M4, unconverged fits:** flagged per pair and excluded from the synthesis ranges.
+- **M5, exposure:** deliberately not synthesised (documented); `from_calibration` requires the training fold.
+- **M6, config keys:** every pretrain key is explicit.
+- **M7, untrusted geometry:** bounds on TIFF tiles, size and compression.
+- **L1, L2, L3, L5, L6, L7:** fixed.
+
+**Accepted, with reasons:**
+- **L4:** the byte cap is checked per slide and can overshoot by one slide. There is no build lock, since it is a single-user OSC job. No fsync.
+
+After the fixes, the real recalibration converged on **44/44** fits.
+
+**Tests:** phase **47 passed**; full suite **1510 passed, 2 skipped**; no-torch **1398 passed, 10 skipped**; bandit 0 issues; pip-audit clean (incl. `imagecodecs==2026.10.10`).
 
 ## Phase 4 — Training (MAGNI-DOM-018)
 
@@ -307,3 +347,4 @@ Acceptance (PRD §12):
 - **2026-11-17.** Phase 0 committed. The stakeholder ran `harness reconcile-config` after `magnigan/**/*.py` was gated.
 - **2026-11-17.** Phase 1 built and reviewed. Real-data checks drove D2, D3 and D4; the review drove D6 and the M1–M4 fixes.
 - **2026-11-17.** The stakeholder confirmed D6 (drop) and the exclusion of structurally failing accepts. Phase 2 built, reviewed and fixed. Public weights pinned (D7); first baseline report recorded.
+- **2026-11-18.** Phase 3 built. The real calibration failure drove D13 (alignment-free calibration); real CAMELYON17 format and licence were verified at the source; review fixes M1–M7.
