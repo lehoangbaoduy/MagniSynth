@@ -1,0 +1,42 @@
+# Stage 1 of layer L1 (GAN-FR24): PSNR-oriented pre-training on CAMELYON17 shards, L1 loss only.
+# Starting points from Real-ESRGAN's recipe, not tuned on our data yet. Typical command (osc_runbook.md):
+#   python -m magnigan.train run magnigan/config/train/pretrain_psnr.toml $GAN_RUNS/x2_l1_psnr_testB \
+#     --set init=model:models/l0-realesrgan_x2plus --set shards=$GAN_DATA/l1_shards \
+#     --set calibration=$GAN_DATA/cal_x2_testB.json --set fold=test=<specimen> --set transition=10x->20x
+# For x4: --set scale=4 --set transition=5x->20x --set init=model:models/l0-realesrgan_x4plus
+name = "pretrain_psnr"
+stage = "psnr"
+scale = 2
+arch = { name = "rrdbnet", scale = 2, num_feat = 64, num_block = 23, num_grow_ch = 32 }
+init = "none"
+data = "shards"
+bundle = ""
+fold = "final"
+shards = ""
+calibration = ""
+transition = "10x->20x"
+patch_lr = 64
+batch_size = 16
+total_steps = 100000
+lr_g = 2e-4
+lr_d = 1e-4
+betas = [0.9, 0.99]
+milestones = [1000000]
+lr_gamma = 0.5
+w_pixel = 1.0
+w_perceptual = 0.0
+w_gan = 0.0
+w_contextual = 0.0
+perceptual_layers = { conv1_2 = 0.1, conv2_2 = 0.1, conv3_4 = 1.0, conv4_4 = 1.0, conv5_4 = 1.0 }
+ema_decay = 0.999
+amp = "bf16"
+checkpoint_every = 5000
+keep_checkpoints = 3
+val_every = 5000
+val_crops = 16
+log_every = 100
+image_every = 5000
+seed = 0
+intensity_normalise = true
+augment = true
+freeze_blocks = 0

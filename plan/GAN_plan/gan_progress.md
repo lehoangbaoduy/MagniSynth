@@ -17,7 +17,7 @@ Legend: `[x]` done and verified · `[~]` partly done (what remains is noted) · 
 | 1 — MagniSynth bundle | GAN-1 / MAGNI-DOM-015 | [x] **Done** (workflow run 14 completed; review approved, all MEDIUM fixed) |
 | 2 — Model core and baselines (CPU) | GAN-2 / MAGNI-DOM-016 | [x] **Done** (workflow run 15; review approved, all MEDIUM fixed) |
 | 3 — Pre-training data | GAN-3 / MAGNI-DOM-017 | [x] **Done** locally (workflow run 16; review approved, all MEDIUM fixed); OSC shard build **(S)** |
-| 4 — Training on OSC | GAN-4 / MAGNI-DOM-018 | [ ] code; OSC runs **(S)** |
+| 4 — Training on OSC | GAN-4 / MAGNI-DOM-018 | [~] Code, tests, OSC jobs and runbook **done and reviewed** (workflow run 17); OSC runs **(S)**; OSC settings VERIFY pending the stakeholder's `env_setup.sh` output |
 | 5 — Evaluation and report | GAN-5 / MAGNI-DOM-019 | [ ] code; real numbers need phase 4 runs **(S)** |
 | 6 — Generate page | GAN-6 / MAGNI-DOM-020 | [ ] |
 | 7 — Final model | GAN-7 | [ ] **(S)** training run; demo after |
@@ -91,6 +91,9 @@ The feature is complete when **all** of the following are checked:
 | D11 | Pre-training shards hold **HR patches only**; the LR is synthesised on the fly during training from the calibrated degradation. | Every epoch sees a fresh degradation, and storage is halved. |
 | D12 | CAMELYON17 patches are taken at level 0 reduced ×2 (~0.48 µm/px), 256 px. Default recipe: 10 slides (patients 000/020/040/060/080, nodes 0–1), ≤ 4000 patches per slide, ≤ 40,000 in total. The optional real-zoom layer L2 (RealSR/DRealSR) is **not implemented**. | The pixel size is a prior choice, not measured against our microscope (open; revisit if L1 does not help in the ablation). L2's licences are unclear and the published recipe excludes it (data_sources.md). |
 | D13 | Degradation calibration is **alignment-free**: σ and gain come from the radially averaged power-spectrum ratio P_LR/P_HR (Gaussian MTF fit); noise comes from Immerkær's estimator on the flattest quarter of LR pixels. | First real run (pixel-domain least squares) pinned σ at its 4 px limit for nearly every pair: it booked residual misregistration as blur. A shift changes only the phase, not the power spectrum (test: σ recovered under 2–5 px shifts). |
+| D14 | Batches are assembled in-process from a `numpy` Generator seeded per step (`[seed, step]`), with no DataLoader workers. | It makes resume bit-identical (tested); the data are small (whole bundle and shards in memory). Revisit if GPU utilisation on OSC shows the sampler is the bottleneck. |
+| D15 | Augmentation is linear and unclipped (flips, 90° turns, gain 0.9–1.1, bias ±0.05). The PRD's gamma jitter is left out. | Gamma would break the exact "LR = area-reduce(HR)" pairing (tested); unclipped values slightly outside [0, 1] are harmless for training. |
+| D16 | One stage file serves x2 and x4: `--set scale=4` also sets `arch.scale`. Stage defaults (lr, steps, loss weights 1/1/0.1, EMA 0.999) follow Real-ESRGAN and are **starting points, not tuned**. | Avoids duplicated configs that drift apart. |
 | D5 | The full suite takes ~128 s, over the gate's 120 s cap for its own re-run of a bare `pytest`. Units therefore run their **module** tests bare (gate-observed), and the full suite runs via `.venv/bin/python -m pytest` for verification. | The gate would otherwise record a spurious RED (exit 124) on every full run (documented imprecision, enforce-gate.sh). |
 
 ---
@@ -293,9 +296,36 @@ Files:
 - `plan/GAN_plan/osc_runbook.md`
 - Tests: `tests/test_gan_losses.py`, `tests/test_gan_train.py` (tiny CPU smoke run, kill/resume, corrupt checkpoint)
 
+Files as listed, plus `magnigan/train_config.py`, `magnigan/checkpoint.py`, `plan/GAN_plan/osc/{submit.sh,_job_env.sh,gpu_check,pretrain_data,train,evaluate}.sbatch`.
+
 Acceptance (PRD §12):
-- [ ] Checkpoint/resume tested locally by killing a smoke run; **(S)** on OSC by killing a job.
-- [ ] **(S)** Model cards for ×2 and ×4 in both folds.
+- [x] **Checkpoint/resume tested locally:**
+  - An interrupted CPU smoke run (stop at step 4, resume to 6) ends with **bit-identical** EMA weights to an uninterrupted run.
+  - A stop request checkpoints and exits; the next run continues.
+  - A corrupted newest checkpoint falls back to the previous one (E12).
+- [ ] **(S)** Same on OSC by killing a job. The `train.sbatch` signal forwarding and self-resubmission are syntax-checked only (no SLURM locally).
+- [ ] **(S)** Model cards for x2 and x4 in both folds (`python -m magnigan.train export`). The export path is tested: the card loads with `load_generator`.
+
+**Code review** (`ecc:code-reviewer`): **WARNING; 0 CRITICAL, 1 HIGH, 8 MEDIUM, 10 LOW.** Fixed test-first (RED observed):
+- **H1, perceptual features:** the VGG features were post-ReLU, because torchvision uses in-place ReLU. They are now stored as clones, so the loss is pre-activation as in Real-ESRGAN; a test uses an in-place-ReLU body.
+- **M1, runbook:** a "start of every session" step sources `settings.sh` and activates the venv.
+- **M2, cancel:** a TERM/scancel no longer resubmits.
+- **M3, signals:** handlers are installed before the slow setup.
+- **M4, GPU determinism:** documented as statistically equivalent, not bitwise.
+- **M5, feature losses:** one VGG pass is shared; the contextual loss runs in fp32.
+- **M7, shard validation:** labelled in-sample.
+- **M8, sizes:** an LR/HR/mask size check.
+- **L4, L6, L8:** fixed.
+
+**Accepted, with reasons:**
+- **M6:** single-threaded sampling and in-RAM shards (D14); revisit if GPU utilisation is low.
+- **L1, L2:** pruning by file and no fsync; the sha256 sidecar catches it.
+- **L5:** duplicate log lines after a resume; dedupe by step.
+- **L7:** D is not frozen during the G step; this costs compute only.
+- **L9:** the scripts run from the repo root (documented).
+- **L10:** no LR decay in the pre-training stages, as an intentional starting point.
+
+**Tests:** phase **29 passed**; full suite **1539 passed, 2 skipped**; no-torch **1404 passed, 13 skipped**; bandit 0 issues.
 
 ## Phase 5 — Evaluation and report (MAGNI-DOM-019)
 
@@ -348,3 +378,4 @@ Acceptance (PRD §12):
 - **2026-11-17.** Phase 1 built and reviewed. Real-data checks drove D2, D3 and D4; the review drove D6 and the M1–M4 fixes.
 - **2026-11-17.** The stakeholder confirmed D6 (drop) and the exclusion of structurally failing accepts. Phase 2 built, reviewed and fixed. Public weights pinned (D7); first baseline report recorded.
 - **2026-11-18.** Phase 3 built. The real calibration failure drove D13 (alignment-free calibration); real CAMELYON17 format and licence were verified at the source; review fixes M1–M7.
+- **2026-11-18.** Phase 4 built (training, OSC jobs, runbook); review H1 (post-ReLU VGG features) and M1–M8 fixed. OSC runs and `env_setup.sh` output are pending (S).

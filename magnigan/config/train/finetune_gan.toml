@@ -1,0 +1,44 @@
+# Fine-tuning on MagniSynth pairs (GAN-FR24, layer FT): GAN losses, lower learning rate, EMA, the fold's
+# training pairs only. Initialise from a pre-training export (L0+L1) or straight from the L0 model (ablation).
+#   --set bundle=$GAN_DATA/bundle_x2 --set fold=test=<specimen> --set init=model:models/<pretrained export>
+# Starting points from Real-ESRGAN's recipe, not tuned on our data yet. Typical command (osc_runbook.md):
+#   python -m magnigan.train run magnigan/config/train/pretrain_psnr.toml $GAN_RUNS/x2_l1_psnr_testB \
+#     --set init=model:models/l0-realesrgan_x2plus --set shards=$GAN_DATA/l1_shards \
+#     --set calibration=$GAN_DATA/cal_x2_testB.json --set fold=test=<specimen> --set transition=10x->20x
+# For x4: --set scale=4 --set transition=5x->20x --set init=model:models/l0-realesrgan_x4plus
+name = "finetune_gan"
+stage = "gan"
+scale = 2
+arch = { name = "rrdbnet", scale = 2, num_feat = 64, num_block = 23, num_grow_ch = 32 }
+init = "none"
+data = "bundle"
+bundle = ""
+fold = "final"
+shards = ""
+calibration = ""
+transition = "10x->20x"
+patch_lr = 64
+batch_size = 16
+total_steps = 20000
+lr_g = 5e-5
+lr_d = 5e-5
+betas = [0.9, 0.99]
+milestones = [1000000]
+lr_gamma = 0.5
+w_pixel = 1.0
+w_perceptual = 1.0
+w_gan = 0.1
+w_contextual = 0.0
+perceptual_layers = { conv1_2 = 0.1, conv2_2 = 0.1, conv3_4 = 1.0, conv4_4 = 1.0, conv5_4 = 1.0 }
+ema_decay = 0.999
+amp = "bf16"
+checkpoint_every = 1000
+keep_checkpoints = 3
+val_every = 500
+val_crops = 8
+log_every = 100
+image_every = 1000
+seed = 0
+intensity_normalise = true
+augment = true
+freeze_blocks = 0
