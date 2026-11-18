@@ -18,7 +18,7 @@ Legend: `[x]` done and verified · `[~]` partly done (what remains is noted) · 
 | 2 — Model core and baselines (CPU) | GAN-2 / MAGNI-DOM-016 | [x] **Done** (workflow run 15; review approved, all MEDIUM fixed) |
 | 3 — Pre-training data | GAN-3 / MAGNI-DOM-017 | [x] **Done** locally (workflow run 16; review approved, all MEDIUM fixed); OSC shard build **(S)** |
 | 4 — Training on OSC | GAN-4 / MAGNI-DOM-018 | [~] Code, tests, OSC jobs and runbook **done and reviewed** (workflow run 17); OSC runs **(S)**; OSC settings VERIFY pending the stakeholder's `env_setup.sh` output |
-| 5 — Evaluation and report | GAN-5 / MAGNI-DOM-019 | [ ] code; real numbers need phase 4 runs **(S)** |
+| 5 — Evaluation and report | GAN-5 / MAGNI-DOM-019 | [x] Code **done and reviewed** (workflow run 18); real GAN numbers and blind review need phase 4 runs and raters **(S)** |
 | 6 — Generate page | GAN-6 / MAGNI-DOM-020 | [ ] |
 | 7 — Final model | GAN-7 | [ ] **(S)** training run; demo after |
 
@@ -94,6 +94,8 @@ The feature is complete when **all** of the following are checked:
 | D14 | Batches are assembled in-process from a `numpy` Generator seeded per step (`[seed, step]`), with no DataLoader workers. | It makes resume bit-identical (tested); the data are small (whole bundle and shards in memory). Revisit if GPU utilisation on OSC shows the sampler is the bottleneck. |
 | D15 | Augmentation is linear and unclipped (flips, 90° turns, gain 0.9–1.1, bias ±0.05). The PRD's gamma jitter is left out. | Gamma would break the exact "LR = area-reduce(HR)" pairing (tested); unclipped values slightly outside [0, 1] are harmless for training. |
 | D16 | One stage file serves x2 and x4: `--set scale=4` also sets `arch.scale`. Stage defaults (lr, steps, loss weights 1/1/0.1, EMA 0.999) follow Real-ESRGAN and are **starting points, not tuned**. | Avoids duplicated configs that drift apart. |
+| D17 | Perceptual criteria (LPIPS, FID/KID) are measured against the HR **mapped to the LR's exposure** (`lpips_norm`, FID reals), like `psnr_norm`. Raw-target PSNR/SSIM/LPIPS are still reported. FID/KID are withheld (None) below 20 patches per group (`--fid-min-patches`). | Exposure differs between captures (GAN-FR5); a normalised model cannot know the other capture's exposure, so a raw target would score brightness, not detail (review M1). A 2048-d covariance from a few patches is noise (review M2). |
+| D18 | The PRD's `magnigan.evaluate report` / `review-score` subcommands are separate modules: `python -m magnigan.report` and `python -m magnigan.review_kit build\|score`. The blind-review trial set depends only on the seed (all raters judge the same fields); each rater gets their own order and sides. Fields are the most textured of 8 random valid positions. The real patch is shown exposure-matched; no label is burned in. | Keeps `evaluate.py` small. A shared trial set is what Cohen's κ needs (R11). Empty background fields cannot be judged. Brightness or a label would give the answer away. |
 | D5 | The full suite takes ~128 s, over the gate's 120 s cap for its own re-run of a bare `pytest`. Units therefore run their **module** tests bare (gate-observed), and the full suite runs via `.venv/bin/python -m pytest` for verification. | The gate would otherwise record a spurious RED (exit 124) on every full run (documented imprecision, enforce-gate.sh). |
 
 ---
@@ -335,9 +337,34 @@ Files:
 - `magnigan/review_kit.py`: kit plus `review-score`.
 - Tests: `tests/test_gan_evaluate.py`, `tests/test_gan_review_kit.py`
 
+Built (all files exist; `fid.py` added, `report.py` and `review_kit.py` new):
+- `evaluate.py`: `chain:NAME` (a ×2 model applied twice on a ×4 bundle, for "×4 direct vs chain"); `psnr_norm`/`ssim_norm`/`lpips_norm` against the exposure-matched HR; optional FID/KID (`--fid`, Inception-v3 via torchvision; D17).
+- `fid.py`: Fréchet distance; unbiased KID (cubic kernel, 50 subsets).
+- `report.py`: Markdown + HTML (everything escaped). It contains metrics per fold and the mean across folds, the GAN-FR32 table (pass/fail/unknown; a missing metric is never a pass, a definite loss is a fail), the PRD §11 ablation verdict (unknown unless every fold evaluated both models), the small-sample warning (< 10 pairs), failure cases (lowest-PSNR patches), calibration quantiles, the last validation of each training run, and the blind-review result.
+- `review_kit.py`: one kit per rater (`index.html`, `images/`, `answers_template.csv`, `answer_key/key.json`, kept apart). Scoring gives accuracy with a 95% Wilson interval per rater and per transition, plus Cohen's κ on shared items.
+
+**Not yet in the report:** fixed visual comparison grids (GAN-FR34) — the evaluation does not save images yet. Add them when the first trained models exist, so the grid shows something worth looking at.
+
+**Real-data smoke (scratch copy, not results):**
+- **Report:** a baseline evaluation (bicubic and Lanczos) of the ×2 bundle rendered end to end. Exposure matching raised bicubic PSNR from 21.95 to 24.86 dB (10x→20x, mean of both folds), which shows how much of the raw error is exposure.
+- **Review kit:** two-rater kits built with L0 on real held-out pairs; scoring ran on synthetic answers. As expected, L0 output looks visibly smoother than the real captures.
+
+**Review (independent code-reviewer):** 0 CRITICAL/HIGH. All points were fixed test-first:
+- M1: exposure-matched target for FID and LPIPS.
+- M2: minimum patch count for FID.
+- M3: the ablation needs every fold.
+- M4: unique trial items; unusable pairs dropped up front.
+- L5: a definite loss is a fail.
+- L6: a used kit folder is refused.
+- L7: images are read once per pair.
+- L8: errors name the missing file.
+- L9: non-finite rows are skipped.
+
+**Tests:** phase **32 passed**; full suite **1564 passed, 2 skipped**; no-torch **1420 passed, 15 skipped**; bandit 0 issues.
+
 Acceptance (PRD §12):
-- [ ] Report and blind-review kit delivered.
-- [ ] **(S)** GAN-FR32 evaluated on real runs.
+- [x] Report and blind-review kit delivered (code; verified on real pairs).
+- [ ] **(S)** GAN-FR32 evaluated on real runs (needs phase 4 models), and the blind review with ≥ 2 raters.
 
 ## Phase 6 — Generate page (MAGNI-DOM-020)
 
@@ -379,3 +406,4 @@ Acceptance (PRD §12):
 - **2026-11-17.** The stakeholder confirmed D6 (drop) and the exclusion of structurally failing accepts. Phase 2 built, reviewed and fixed. Public weights pinned (D7); first baseline report recorded.
 - **2026-11-18.** Phase 3 built. The real calibration failure drove D13 (alignment-free calibration); real CAMELYON17 format and licence were verified at the source; review fixes M1–M7.
 - **2026-11-18.** Phase 4 built (training, OSC jobs, runbook); review H1 (post-ReLU VGG features) and M1–M8 fixed. OSC runs and `env_setup.sh` output are pending (S).
+- **2026-11-18.** Phase 5 built (evaluation, report, blind-review kit). The review's M1 (exposure-matched perceptual target) drove D17; D18 recorded.

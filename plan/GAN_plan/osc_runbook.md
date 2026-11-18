@@ -131,6 +131,25 @@ bash plan/GAN_plan/osc/submit.sh evaluate $GAN_DATA/bundle_x2 $GAN_RUNS/eval_x2_
 
 A model trained for fold `test=X` is scored only on X's held-out specimen, and the report says so.
 
+- **Options:** add `--fid` for FID/KID (Inception-v3 downloads once; reported only for groups with ≥ 20 patches, so use `--patches 16` or more). For ×4, `chain:NAME` runs a ×2 model twice next to the direct ×4 model.
+- **Ablation and success check** (PRD §11, GAN-FR32): run every method of the ablation on each fold's model, then:
+
+```bash
+python -m magnigan.report $GAN_RUNS/report_x2 $GAN_RUNS/eval_x2_hyd $GAN_RUNS/eval_x2_bee \
+  --role gan=model:FT --role no_gan=model:NOGAN --ablation model:L0FT,model:L0L1FT \
+  --calibration $GAN_DATA/cal_x2_test_Hydrilla_Verticillata_Leaf.json --run $GAN_RUNS/x2_ft_hyd
+```
+
+  Name each method the same way in every fold's evaluation (for example `--model FT=models/x2-L0L1FT-hyd` in one fold and `--model FT=models/x2-L0L1FT-bee` in the other). The report then pairs them up across folds.
+
+- **Blind review** (R11), one kit per rater. Send the folder **without** `answer_key/`:
+
+```bash
+python -m magnigan.review_kit build $GAN_DATA/bundle_x2 kit_prof --rater prof \
+  --model "test=Hydrilla Verticillata Leaf=models/x2-L0L1FT-hyd" --model "test=Honeybee worker leg - composite=models/x2-L0L1FT-bee"
+python -m magnigan.review_kit score kit_prof=prof.csv kit_r2=r2.csv --out review_scores.json   # then report --review review_scores.json
+```
+
 ## 8. Bring results home
 
 Copy `models/<id>/` (weights plus `model_card.json`) and the `eval_*` folders back to the local `models/` and the progress doc. A model is listed by the app only if its card's SHA-256 matches its weights.
