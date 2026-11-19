@@ -6,7 +6,22 @@
 # sees an A100-SXM4-80GB on Ascend, project space exists. Still VERIFY: per-cluster CPU counts.
 
 OSC_ACCOUNT="${OSC_ACCOUNT:-PJS0401}"          # PRD §13.1 item 22
-CLUSTER="${CLUSTER:-cardinal}"                 # cardinal (H100 94 GB) | ascend (A100 40/80 GB)
+# cardinal (H100 94 GB) | ascend (A100 40/80 GB). Jobs run on the cluster you submit FROM, so by
+# default this is detected (inside a job: SLURM_CLUSTER_NAME; on a login node: Slurm's ClusterName).
+# The 2026-11-19 gpu_check submitted from Ascend with the old fixed default "cardinal" and landed on
+# an A100 40 GB, where Cardinal's batch 32 could run out of memory.
+if [ -z "${CLUSTER:-}" ]; then
+  CLUSTER="${SLURM_CLUSTER_NAME:-}"
+  if [ -z "$CLUSTER" ] && command -v scontrol >/dev/null 2>&1; then
+    CLUSTER="$(scontrol show config 2>/dev/null | awk '$1 == "ClusterName" {print $3; exit}')"
+  fi
+  CLUSTER="$(printf '%s' "$CLUSTER" | tr '[:upper:]' '[:lower:]')"
+  case "$CLUSTER" in
+    cardinal|ascend) ;;
+    *) [ -n "$CLUSTER" ] && echo "settings.sh: Slurm cluster '$CLUSTER' not recognised; assuming cardinal (set CLUSTER to override)" >&2
+       CLUSTER=cardinal ;;
+  esac
+fi
 
 # Where things live on OSC. The default plan fits in <= 200 GB (GAN-FR59).
 # Confirmed 2026-11-19 (env_setup.sh): project space /fs/ess/PJS0401 exists with a 500 GB quota

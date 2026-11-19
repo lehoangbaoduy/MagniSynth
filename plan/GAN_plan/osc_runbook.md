@@ -19,7 +19,7 @@ Every command below runs **from the repository root on OSC** (`$GAN_REPO`). Numb
 
 Storage (GAN-FR59): the default plan needs ≤ 200 GB. On 2026-11-19 `env_setup.sh` confirmed project space `/fs/ess/PJS0401` with a 500 GB quota **shared by the whole project**, about 8 GB used. `settings.sh` therefore puts data and runs there under your user name. Check `quota -s` before the L1 shard build so the project's teammates are not squeezed. Never keep the only copy of anything on `/fs/scratch` (it is purged).
 
-Choose the cluster per job: `CLUSTER=cardinal` (H100 94 GB, default) or `CLUSTER=ascend` (A100 40/80 GB) in front of any command.
+The cluster is detected from where you submit: a job runs on the cluster whose login node you are on. Ascend means A100 40/80 GB, batch 16; Cardinal means H100 94 GB, batch 32. Set `CLUSTER=cardinal` or `CLUSTER=ascend` in front of a command only to override the detection. `submit.sh` prints the cluster it used.
 
 ## Start of every session (review M1)
 

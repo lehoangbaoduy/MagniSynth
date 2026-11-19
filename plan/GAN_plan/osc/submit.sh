@@ -11,7 +11,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=settings.sh
 . "$HERE/settings.sh"
 JOB="${1:?job name: gpu_check | pretrain_data | train | evaluate}"; shift
-TIME="${TIME:-24:00:00}"
+if [ "$JOB" = gpu_check ]; then TIME="${TIME:-00:15:00}"; else TIME="${TIME:-24:00:00}"; fi
+echo "submit.sh: cluster $CLUSTER (batch $DEFAULT_BATCH), account $OSC_ACCOUNT, time $TIME, logs in $GAN_RUNS" >&2
 COMMON=(--account="$OSC_ACCOUNT" --time="$TIME" --output="$GAN_RUNS/slurm-%x-%j.out")
 [ -n "${DEPENDENCY:-}" ] && COMMON+=(--dependency="$DEPENDENCY")
 mkdir -p "$GAN_RUNS"
