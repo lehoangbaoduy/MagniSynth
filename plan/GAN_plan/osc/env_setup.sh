@@ -44,7 +44,5 @@ for d in "$OSC_PROJECT_DIR" "$OSC_SCRATCH_DIR"; do
 done
 command -v OSCusage >/dev/null 2>&1 && OSCusage 2>/dev/null | head -n 20
 echo "GAN_DATA=$GAN_DATA  GAN_RUNS=$GAN_RUNS"
-if [ -d "$OSC_PROJECT_DIR" ]; then
-  echo "SUGGESTION: project space exists; set GAN_DATA=$OSC_PROJECT_DIR/magnisynth-gan/data in settings.sh"
-fi
+echo "GAN_STORE=$GAN_STORE (data and runs; project space is used automatically when it exists)"
 echo "Done. Record the printed versions and storage in plan/GAN_plan/gan_progress.md (phase 0)."

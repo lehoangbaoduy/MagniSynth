@@ -10,13 +10,14 @@ Every command below runs **from the repository root on OSC** (`$GAN_REPO`). Numb
 
 | Variable (osc/settings.sh) | Default | Holds |
 |---|---|---|
-| `GAN_HOME` | `~/magnisynth-gan` | everything below |
+| `GAN_HOME` | `~/magnisynth-gan` | the repo clone and the venv |
+| `GAN_STORE` | `/fs/ess/PJS0401/$USER/magnisynth-gan` (or `$GAN_HOME` if project space is missing) | data and runs |
 | `GAN_REPO` | `$GAN_HOME/MagniSynth` | this repository (`git clone`, branch `feature/gan`) |
 | `GAN_VENV` | `$GAN_HOME/venv` | Python environment |
-| `GAN_DATA` | `$GAN_HOME/data` | bundles, calibration files, L1 shards, public weights |
-| `GAN_RUNS` | `$GAN_HOME/runs` | training runs, SLURM logs |
+| `GAN_DATA` | `$GAN_STORE/data` | bundles, calibration files, L1 shards, public weights |
+| `GAN_RUNS` | `$GAN_STORE/runs` | training runs, SLURM logs |
 
-Storage (GAN-FR59): the default plan needs ≤ 200 GB, so the 500 GB home directory is enough. If `env_setup.sh` reports project space under `/fs/ess/PJS0401`, point `GAN_DATA`/`GAN_RUNS` there. Never keep the only copy of anything on `/fs/scratch` (it is purged).
+Storage (GAN-FR59): the default plan needs ≤ 200 GB. On 2026-11-19 `env_setup.sh` confirmed project space `/fs/ess/PJS0401` with a 500 GB quota **shared by the whole project**, about 8 GB used. `settings.sh` therefore puts data and runs there under your user name. Check `quota -s` before the L1 shard build so the project's teammates are not squeezed. Never keep the only copy of anything on `/fs/scratch` (it is purged).
 
 Choose the cluster per job: `CLUSTER=cardinal` (H100 94 GB, default) or `CLUSTER=ascend` (A100 40/80 GB) in front of any command.
 
@@ -49,7 +50,7 @@ Build the MagniSynth bundles **locally**, where the raw images and the Fly backu
 python -m magniprep.export_dataset output "magnification images" reviews/review_decisions.jsonl export --license none
 python -m magnigan.bundle export gan_data/bundle_x2 --scale 2
 python -m magnigan.bundle export gan_data/bundle_x4 --scale 4
-rsync -av gan_data/bundle_x2 gan_data/bundle_x4 <osc-user>@cardinal.osc.edu:magnisynth-gan/data/
+rsync -av gan_data/bundle_x2 gan_data/bundle_x4 <osc-user>@cardinal.osc.edu:/fs/ess/PJS0401/<osc-user>/magnisynth-gan/data/
 ```
 
 Check `stats.json` in each bundle: pair counts, exclusions with reasons, warnings.
