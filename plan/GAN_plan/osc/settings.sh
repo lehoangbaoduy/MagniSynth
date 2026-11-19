@@ -2,8 +2,8 @@
 # Every value can be overridden from the environment before sourcing, e.g.
 #   CLUSTER=ascend source plan/GAN_plan/osc/settings.sh
 #
-# Storage confirmed on OSC 2026-11-19. Still VERIFY: the python module name (env_setup.sh prints
-# `module avail python` if loading it fails) and the per-cluster CPU counts.
+# Confirmed on OSC 2026-11-19 (env_setup.sh): python/3.12 loads (Python 3.12.4), torch 2.15.0+cu132
+# sees an A100-SXM4-80GB on Ascend, project space exists. Still VERIFY: per-cluster CPU counts.
 
 OSC_ACCOUNT="${OSC_ACCOUNT:-PJS0401}"          # PRD §13.1 item 22
 CLUSTER="${CLUSTER:-cardinal}"                 # cardinal (H100 94 GB) | ascend (A100 40/80 GB)
@@ -15,7 +15,8 @@ CLUSTER="${CLUSTER:-cardinal}"                 # cardinal (H100 94 GB) | ascend 
 OSC_PROJECT_DIR="${OSC_PROJECT_DIR:-/fs/ess/${OSC_ACCOUNT}}"       # project space (backed up, shared quota)
 OSC_SCRATCH_DIR="${OSC_SCRATCH_DIR:-/fs/scratch/${OSC_ACCOUNT}}"   # large, but purged; never the only copy
 GAN_HOME="${GAN_HOME:-$HOME/magnisynth-gan}"
-GAN_REPO="${GAN_REPO:-$GAN_HOME/MagniSynth}"
+# the clone this file lives in, wherever it was cloned (e.g. ~/hle5/MagniSynth on 2026-11-19)
+GAN_REPO="${GAN_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}"
 GAN_VENV="${GAN_VENV:-$GAN_HOME/venv}"
 if [ -d "$OSC_PROJECT_DIR" ]; then
   GAN_STORE="${GAN_STORE:-$OSC_PROJECT_DIR/${USER:-$(id -un)}/magnisynth-gan}"
@@ -44,7 +45,7 @@ case "$CLUSTER" in
     ;;
 esac
 
-# Module names (python: VERIFY). env_setup.sh falls back to the system python3 if loading fails.
+# Module names (python/3.12 confirmed 2026-11-19). env_setup.sh falls back to the system python3 if loading fails.
 PYTHON_MODULE="${PYTHON_MODULE:-python/3.12}"
 CUDA_MODULE="${CUDA_MODULE:-}"                 # the pip CUDA wheels bundle their runtime; usually empty
 

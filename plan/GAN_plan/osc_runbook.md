@@ -10,9 +10,9 @@ Every command below runs **from the repository root on OSC** (`$GAN_REPO`). Numb
 
 | Variable (osc/settings.sh) | Default | Holds |
 |---|---|---|
-| `GAN_HOME` | `~/magnisynth-gan` | the repo clone and the venv |
+| `GAN_HOME` | `~/magnisynth-gan` | the venv |
 | `GAN_STORE` | `/fs/ess/PJS0401/$USER/magnisynth-gan` (or `$GAN_HOME` if project space is missing) | data and runs |
-| `GAN_REPO` | `$GAN_HOME/MagniSynth` | this repository (`git clone`, branch `feature/gan`) |
+| `GAN_REPO` | the clone that holds `settings.sh` (any location) | this repository (`git clone`, branch `feature/gan`) |
 | `GAN_VENV` | `$GAN_HOME/venv` | Python environment |
 | `GAN_DATA` | `$GAN_STORE/data` | bundles, calibration files, L1 shards, public weights |
 | `GAN_RUNS` | `$GAN_STORE/runs` | training runs, SLURM logs |
